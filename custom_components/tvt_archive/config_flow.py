@@ -96,6 +96,7 @@ def _camera_input(user_input: Mapping[str, Any]) -> dict[str, Any]:
     dvr = data.get(CONF_DEVICE) == DEVICE_DVR
     data[CONF_PORT] = int(data.get(CONF_PORT) or (DVR_PORT if dvr else DEFAULT_PORT))
     if not dvr:
+        data.pop(CONF_DEVICE, None)
         data.pop(CONF_CHANNEL, None)
     return data
 

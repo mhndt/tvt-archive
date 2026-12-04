@@ -27,11 +27,13 @@ from homeassistant.helpers.typing import ConfigType
 from .api import TVTArchiveApi, TVTArchiveApiError, TVTArchiveAuthError
 from .const import (
     CONF_CAMERA_ID,
+    CONF_DEVICE,
     CONF_MIGRATED_FROM,
     CONF_MOTION,
     DATA_FRONTEND_REGISTERED,
     DATA_STATIC_REGISTERED,
     DATA_VIEWS_REGISTERED,
+    DEVICE_DVR,
     DOMAIN,
     PANEL_MODULE_PATH,
     PANEL_URL_PATH,
@@ -51,7 +53,7 @@ from .local import (
 from .services import async_register_services
 
 _LOGGER = logging.getLogger(__name__)
-PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.CAMERA]
+PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR]
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 
@@ -223,10 +225,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         _adopt(hass, entry)
     coordinator = TVTArchiveCoordinator(hass, entry, api)
     await coordinator.async_config_entry_first_refresh()
+    cameras = coordinator.data.get("cameras", [])
+    platforms = [
+        *PLATFORMS,
+        *([Platform.CAMERA] if any(c.get(CONF_DEVICE) == DEVICE_DVR for c in cameras) else []),
+    ]
     domain_data = hass.data.setdefault(DOMAIN, {})
     domain_data[entry.entry_id] = {
         "api": api,
         "coordinator": coordinator,
+        "platforms": platforms,
         "camera_id": coordinator.camera_id,
         "builtin": is_builtin(entry.data),
         "media_key": f"{entry.entry_id}:{key}".encode(),
@@ -235,7 +243,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         register_views(hass)
         domain_data[DATA_VIEWS_REGISTERED] = True
     await _async_register_frontend(hass)
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    await hass.config_entries.async_forward_entry_setups(entry, platforms)
     return True
 
 
@@ -249,7 +257,8 @@ def _builtin_in_use(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+    platforms = hass.data.get(DOMAIN, {}).get(entry.entry_id, {}).get("platforms", PLATFORMS)
+    if not await hass.config_entries.async_unload_platforms(entry, platforms):
         return False
     hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
     if is_builtin(entry.data) and not _builtin_in_use(hass, entry):
