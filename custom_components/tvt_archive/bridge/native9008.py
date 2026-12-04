@@ -40,6 +40,7 @@ KIND_PLAYBACK_CONTINUE = 0x0000090A
 KIND_PLAYBACK_STOP = 0x00000908
 STOP_REQUEST_ID = 0
 BAG_END_MARKER = 2
+END_MARKER = 3
 CONTINUATION_SILENCE_SECONDS = 1.0
 NATIVE_VIDEO_STALL_SECONDS = max(
     5.0, min(float(os.environ.get("TVT_ARCHIVE_NATIVE_VIDEO_STALL_SECONDS", "15")), 120.0)
@@ -51,6 +52,7 @@ KIND_RECORDED_MEDIA = 0x01000C05
 VIDEO_INDEX = struct.Struct("<IQ")
 
 LOGIN_REQUEST_ID = 0x00000105
+LOGIN_REPLY_SECONDS = 20.0
 CONFIG_REQUEST_ID = 0x0000FFFF
 MAX_NORMAL_FRAME = 32 * 1024 * 1024
 MAX_FRAGMENTED_OBJECT = 32 * 1024 * 1024
@@ -76,6 +78,21 @@ class TVT9008LoginStalled(TVT9008Error, TimeoutError):
     pass
 
 
+class TVT9008LoginRefused(TVT9008Error):
+    pass
+
+
+LOGIN_CREDENTIAL_CODES = {0, 2}
+LOGIN_FAIL_REASONS = {
+    1: "unsupported client version",
+    3: "too many connections",
+    4: "refused",
+    0x0D: "MAC rejected",
+    0x0E: "unsupported client",
+    0x1E: "password change required",
+}
+
+
 @dataclass
 class InnerFrame:
     kind: int
@@ -84,6 +101,17 @@ class InnerFrame:
     body: bytes
     fragmented: bool = False
     fragment_id: int | None = None
+
+
+@dataclass
+class MediaEvent:
+    kind: str
+    stream_id: int
+    payload: bytes = b""
+    pts_us: int = 0
+    keyframe: bool = False
+    width: int = 0
+    height: int = 0
 
 
 @dataclass
@@ -197,70 +225,77 @@ class ApplicationObjectReader:
                 return self.read_exact(declared), False, None
 
             self._fill(32)
-            object_id, chunk_count, total_length, chunk_index, chunk_length, reserved = (
-                struct.unpack_from("<IIIIII", self.buffer, 8)
-            )
+            reserved = struct.unpack_from("<I", self.buffer, 28)[0]
             if reserved != 0:
+                object_id = struct.unpack_from("<I", self.buffer, 8)[0]
                 raise TVT9008Error(f"Fragment {object_id} has nonzero reserved field")
-            if not (1 <= chunk_count <= MAX_FRAGMENT_CHUNKS):
-                raise TVT9008Error(f"Fragment {object_id} has invalid chunk count")
-            if not (1 <= chunk_index <= chunk_count):
-                raise TVT9008Error(f"Fragment {object_id} has invalid chunk index")
-            if not (1 <= total_length <= MAX_FRAGMENTED_OBJECT):
-                raise TVT9008Error(f"Fragment {object_id} has invalid total length")
-            if not (1 <= chunk_length <= MAX_FRAGMENTED_OBJECT):
-                raise TVT9008Error(f"Fragment {object_id} has invalid chunk length")
+            assembled = self._read_chunk(8, 32)
+            if assembled is not None:
+                return assembled
 
-            self._fill(32 + chunk_length)
-            del self.buffer[:32]
-            chunk = self.read_exact(chunk_length)
-            now = time.monotonic()
-            assembly = self.fragments.get(object_id)
-            if assembly is None:
-                if len(self.fragments) >= MAX_INFLIGHT_FRAGMENT_OBJECTS:
-                    raise TVT9008Error("Too many incomplete fragmented objects")
-                assembly = FragmentAssembly(chunk_count, total_length, {}, updated_at=now)
-                self.fragments[object_id] = assembly
-            elif assembly.chunk_count != chunk_count or assembly.total_length != total_length:
-                self._discard_fragment(object_id)
-                raise TVT9008Error(f"Fragment metadata changed for object {object_id}")
+    def _read_chunk(
+        self, fields_at: int, header_size: int
+    ) -> tuple[bytes, bool, int | None] | None:
+        object_id, chunk_count, total_length, chunk_index, chunk_length, _ = struct.unpack_from(
+            "<IIIIII", self.buffer, fields_at
+        )
+        if not (1 <= chunk_count <= MAX_FRAGMENT_CHUNKS):
+            raise TVT9008Error(f"Fragment {object_id} has invalid chunk count")
+        if not (1 <= chunk_index <= chunk_count):
+            raise TVT9008Error(f"Fragment {object_id} has invalid chunk index")
+        if not (1 <= total_length <= MAX_FRAGMENTED_OBJECT):
+            raise TVT9008Error(f"Fragment {object_id} has invalid total length")
+        if not (1 <= chunk_length <= MAX_FRAGMENTED_OBJECT):
+            raise TVT9008Error(f"Fragment {object_id} has invalid chunk length")
 
-            existing = assembly.chunks.get(chunk_index)
-            if existing is not None:
-                assembly.updated_at = now
-                self.fragment_chunks += 1
-                if existing != chunk:
-                    self._discard_fragment(object_id)
-                    raise TVT9008Error(
-                        f"Fragment {object_id} duplicate chunk {chunk_index} changed"
-                    )
-                continue
-
-            retained = assembly.received_bytes + chunk_length
-            if retained > MAX_FRAGMENTED_OBJECT:
-                self._discard_fragment(object_id)
-                raise TVT9008Error(f"Fragment {object_id} retained too many bytes")
-            if self.fragment_bytes + chunk_length > MAX_INFLIGHT_FRAGMENT_BYTES:
-                self._discard_fragment(object_id)
-                raise TVT9008Error("In-flight fragment memory limit exceeded")
-
-            assembly.chunks[chunk_index] = chunk
-            assembly.received_bytes = retained
-            assembly.updated_at = now
-            self.fragment_bytes += chunk_length
-            self.fragment_chunks += 1
-            if len(assembly.chunks) != assembly.chunk_count:
-                continue
-            try:
-                payload = b"".join(assembly.chunks[index] for index in range(1, chunk_count + 1))
-            except KeyError as exc:
-                self._discard_fragment(object_id)
-                raise TVT9008Error(f"Fragment object {object_id} is incomplete") from exc
+        self._fill(header_size + chunk_length)
+        del self.buffer[:header_size]
+        chunk = self.read_exact(chunk_length)
+        now = time.monotonic()
+        assembly = self.fragments.get(object_id)
+        if assembly is None:
+            if len(self.fragments) >= MAX_INFLIGHT_FRAGMENT_OBJECTS:
+                raise TVT9008Error("Too many incomplete fragmented objects")
+            assembly = FragmentAssembly(chunk_count, total_length, {}, updated_at=now)
+            self.fragments[object_id] = assembly
+        elif assembly.chunk_count != chunk_count or assembly.total_length != total_length:
             self._discard_fragment(object_id)
-            if len(payload) < total_length:
-                raise TVT9008Error(f"Fragment object {object_id} reconstructed short")
-            self.fragmented_objects += 1
-            return payload[:total_length], True, object_id
+            raise TVT9008Error(f"Fragment metadata changed for object {object_id}")
+
+        existing = assembly.chunks.get(chunk_index)
+        if existing is not None:
+            assembly.updated_at = now
+            self.fragment_chunks += 1
+            if existing != chunk:
+                self._discard_fragment(object_id)
+                raise TVT9008Error(f"Fragment {object_id} duplicate chunk {chunk_index} changed")
+            return None
+
+        retained = assembly.received_bytes + chunk_length
+        if retained > MAX_FRAGMENTED_OBJECT:
+            self._discard_fragment(object_id)
+            raise TVT9008Error(f"Fragment {object_id} retained too many bytes")
+        if self.fragment_bytes + chunk_length > MAX_INFLIGHT_FRAGMENT_BYTES:
+            self._discard_fragment(object_id)
+            raise TVT9008Error("In-flight fragment memory limit exceeded")
+
+        assembly.chunks[chunk_index] = chunk
+        assembly.received_bytes = retained
+        assembly.updated_at = now
+        self.fragment_bytes += chunk_length
+        self.fragment_chunks += 1
+        if len(assembly.chunks) != assembly.chunk_count:
+            return None
+        try:
+            payload = b"".join(assembly.chunks[index] for index in range(1, chunk_count + 1))
+        except KeyError as exc:
+            self._discard_fragment(object_id)
+            raise TVT9008Error(f"Fragment object {object_id} is incomplete") from exc
+        self._discard_fragment(object_id)
+        if len(payload) < total_length:
+            raise TVT9008Error(f"Fragment object {object_id} reconstructed short")
+        self.fragmented_objects += 1
+        return payload[:total_length], True, object_id
 
 
 def _xor_repeating(data: bytes, key: bytes) -> bytes:
@@ -477,7 +512,9 @@ class TVT9008Client:
             )
             try:
                 reply = self.wait_for(
-                    (KIND_LOGIN_RESPONSE, KIND_LOGIN_FAILED), LOGIN_REQUEST_ID, self.timeout
+                    (KIND_LOGIN_RESPONSE, KIND_LOGIN_FAILED),
+                    LOGIN_REQUEST_ID,
+                    max(self.timeout, LOGIN_REPLY_SECONDS),
                 )
             except TimeoutError as error:
                 raise TVT9008LoginStalled(
@@ -485,7 +522,10 @@ class TVT9008Client:
                 ) from error
             if reply.kind == KIND_LOGIN_FAILED:
                 code = struct.unpack_from("<I", reply.body)[0] if len(reply.body) >= 4 else 0
-                raise TVT9008AuthError(f"Camera rejected the login (code {code})")
+                if code in LOGIN_CREDENTIAL_CODES:
+                    raise TVT9008AuthError(f"Camera rejected the login (code {code})")
+                reason = LOGIN_FAIL_REASONS.get(code, "refused")
+                raise TVT9008LoginRefused(f"Login failed: {reason} (code {code})")
             sock.settimeout(0.75)
             self._heartbeat_stop.clear()
             self._heartbeat_thread = threading.Thread(target=self._heartbeat_loop, daemon=True)
@@ -642,6 +682,34 @@ class TVT9008Client:
             )
         return results
 
+    def start_playback(
+        self, request_id: int, start_epoch: int, stop_epoch: int, *, backup: bool = False
+    ) -> None:
+        self.send(
+            KIND_PLAYBACK_START, request_id, self._playback_body(start_epoch, stop_epoch, backup)
+        )
+
+    def wait_playback_started(self, request_id: int, timeout: float) -> None:
+        self.wait_for(KIND_PLAYBACK_START_RESPONSE, request_id, timeout)
+
+    def continue_playback(self, request_id: int) -> None:
+        self.send(KIND_PLAYBACK_CONTINUE, request_id)
+
+    def media_event(self, frame: InnerFrame | None) -> MediaEvent | None:
+        if frame is None or frame.kind != KIND_RECORDED_MEDIA:
+            return None
+        body = frame.body
+        if len(body) < MEDIA_HEADER_SIZE:
+            return MediaEvent("other", frame.request_id)
+        if body[:2] == b"\x00\x00" and body[3] in (BAG_END_MARKER, END_MARKER):
+            kind = "bag_end" if body[3] == BAG_END_MARKER else "end"
+            return MediaEvent(kind, frame.request_id)
+        media_type, payload, timestamp_us, keyframe = self._extract_media(frame)
+        width, height = struct.unpack_from("<II", body, 8)
+        return MediaEvent(
+            media_type, frame.request_id, payload, timestamp_us, keyframe, width, height
+        )
+
     def stop_playback(self) -> None:
         try:
             self.send(KIND_PLAYBACK_STOP, STOP_REQUEST_ID)
@@ -699,10 +767,8 @@ class TVT9008Client:
         start_epoch = int(time.mktime(start.timetuple()))
         stop_epoch = int(time.mktime(stop.timetuple()))
         summary = CaptureSummary()
-        self.send(
-            KIND_PLAYBACK_START, request_id, self._playback_body(start_epoch, stop_epoch, backup)
-        )
-        self.wait_for(KIND_PLAYBACK_START_RESPONSE, request_id, self.timeout)
+        self.start_playback(request_id, start_epoch, stop_epoch, backup=backup)
+        self.wait_playback_started(request_id, self.timeout)
         target_end_us = stop_epoch * 1_000_000
         deadline = time.monotonic() + duration * NATIVE_CAPTURE_DEADLINE_FACTOR + 60
         # Continue 100-frame bags; nudge when markers are missing.
@@ -772,21 +838,25 @@ class TVT9008Client:
                         and now - last_nudge >= CONTINUATION_SILENCE_SECONDS
                     ):
                         last_nudge = now
-                        self.send(KIND_PLAYBACK_CONTINUE, request_id)
+                        self.continue_playback(request_id)
                         summary.continuation_commands += 1
                     continue
-                if (
-                    frame is None
-                    or frame.kind != KIND_RECORDED_MEDIA
-                    or frame.request_id != request_id
-                ):
+                event = self.media_event(frame)
+                if event is None or event.stream_id != request_id:
                     continue
-                if is_bag_end(frame.body):
+                if event.kind == "bag_end":
                     bag_markers += 1
-                    self.send(KIND_PLAYBACK_CONTINUE, request_id)
+                    self.continue_playback(request_id)
                     summary.continuation_commands += 1
                     continue
-                media_type, payload, timestamp_us, keyframe = self._extract_media(frame)
+                if event.kind == "end" and summary.video_frames:
+                    break
+                media_type, payload, timestamp_us, keyframe = (
+                    event.kind,
+                    event.payload,
+                    event.pts_us,
+                    event.keyframe,
+                )
                 if media_type == "video":
                     video.write(payload)
                     index.write(VIDEO_INDEX.pack(len(payload), timestamp_us))

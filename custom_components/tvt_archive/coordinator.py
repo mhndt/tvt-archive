@@ -14,7 +14,14 @@ from homeassistant.util import dt as dt_util
 
 from .api import TVTArchiveApi, TVTArchiveApiError, TVTArchiveAuthError
 from .bridge.native9008 import posix_zone
-from .const import CONF_CAMERA_ID, CONF_RECORDING_AUDIO, DEFAULT_PORT, DOMAIN
+from .const import (
+    CONF_CAMERA_ID,
+    CONF_CHANNEL,
+    CONF_DEVICE,
+    CONF_RECORDING_AUDIO,
+    DEFAULT_PORT,
+    DOMAIN,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -113,6 +120,7 @@ class TVTArchiveCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 CONF_USERNAME: data[CONF_USERNAME],
                 CONF_PASSWORD: data[CONF_PASSWORD],
                 CONF_RECORDING_AUDIO: data.get(CONF_RECORDING_AUDIO, "auto"),
+                **{key: data[key] for key in (CONF_DEVICE, CONF_CHANNEL) if key in data},
             }
         )
         _LOGGER.warning("Restored %s on the bridge", self.config_entry.title)

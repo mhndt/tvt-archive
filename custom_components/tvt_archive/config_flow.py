@@ -28,18 +28,23 @@ from homeassistant.helpers.service_info.hassio import HassioServiceInfo
 from .api import TVTArchiveApi, TVTArchiveApiError, TVTArchiveAuthError
 from .const import (
     CONF_CAMERA_ID,
+    CONF_CHANNEL,
+    CONF_DEVICE,
     CONF_MODE,
     CONF_MOTION,
     CONF_RECORDING_AUDIO,
     CONF_TOKEN,
     DEFAULT_PORT,
+    DEVICE_DVR,
     DOMAIN,
+    DVR_PORT,
     MODE_BUILTIN,
 )
 from .local import (
     async_bridge_api,
     async_local_bridge,
     bridge_key,
+    camera_key,
     camera_login,
     camera_uid,
     is_builtin,
@@ -56,6 +61,8 @@ RECORDING_AUDIO_MODES = {
     "off": "Disabled",
 }
 
+DEVICES = {"ipc": "Camera (TCP 9008)", DEVICE_DVR: "DVR (TCP 6036)"}
+
 PASSWORD = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
 
 
@@ -70,14 +77,27 @@ def _camera_schema(
             vol.Required(CONF_HOST, default=defaults.get(CONF_HOST, "")): str,
             vol.Required(CONF_USERNAME, default=defaults.get(CONF_USERNAME, "admin")): str,
             password: PASSWORD,
-            vol.Required(CONF_PORT, default=int(defaults.get(CONF_PORT, DEFAULT_PORT))): vol.All(
-                vol.Coerce(int), vol.Range(min=1, max=65535)
+            vol.Required(CONF_DEVICE, default=defaults.get(CONF_DEVICE, "ipc")): vol.In(DEVICES),
+            vol.Required(CONF_CHANNEL, default=int(defaults.get(CONF_CHANNEL, 1))): vol.All(
+                vol.Coerce(int), vol.Range(min=1, max=64)
             ),
+            vol.Optional(
+                CONF_PORT, description={"suggested_value": defaults.get(CONF_PORT)}
+            ): vol.All(vol.Coerce(int), vol.Range(min=1, max=65535)),
             vol.Required(
                 CONF_RECORDING_AUDIO, default=defaults.get(CONF_RECORDING_AUDIO, "auto")
             ): vol.In(RECORDING_AUDIO_MODES),
         }
     )
+
+
+def _camera_input(user_input: Mapping[str, Any]) -> dict[str, Any]:
+    data = dict(user_input)
+    dvr = data.get(CONF_DEVICE) == DEVICE_DVR
+    data[CONF_PORT] = int(data.get(CONF_PORT) or (DVR_PORT if dvr else DEFAULT_PORT))
+    if not dvr:
+        data.pop(CONF_CHANNEL, None)
+    return data
 
 
 def _camera_error(error: Exception) -> str:
@@ -239,9 +259,7 @@ class TVTArchiveConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         camera = self._orphans.get(str(user_input[CONF_CAMERA_ID]))
         if camera is None:
             return await self.async_step_camera()
-        await self.async_set_unique_id(
-            camera_uid(camera["host"], camera.get("port", DEFAULT_PORT)), raise_on_progress=False
-        )
+        await self.async_set_unique_id(camera_key(camera), raise_on_progress=False)
         self._abort_if_unique_id_configured()
         self._adopt = camera
         return await self.async_step_adopt()
@@ -284,9 +302,8 @@ class TVTArchiveConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return self.async_abort(reason="cannot_connect")
         errors = {}
         if user_input is not None:
-            await self.async_set_unique_id(
-                camera_uid(user_input[CONF_HOST], user_input[CONF_PORT]), raise_on_progress=False
-            )
+            user_input = _camera_input(user_input)
+            await self.async_set_unique_id(camera_key(user_input), raise_on_progress=False)
             self._abort_if_unique_id_configured()
             try:
                 result = await self._api.add_camera(dict(user_input))
@@ -396,7 +413,8 @@ class TVTArchiveConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         entry = self._get_reconfigure_entry()
         errors = {}
         if user_input is not None:
-            uid = camera_uid(user_input[CONF_HOST], user_input[CONF_PORT])
+            user_input = _camera_input(user_input)
+            uid = camera_key(user_input)
             if any(
                 e.unique_id == uid and e.entry_id != entry.entry_id
                 for e in self._async_current_entries()
@@ -432,6 +450,8 @@ class TVTArchiveConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 CONF_PORT: camera.get("port", DEFAULT_PORT),
                 CONF_USERNAME: camera.get("username", "admin"),
                 CONF_RECORDING_AUDIO: camera.get("recording_audio", "auto"),
+                CONF_DEVICE: camera.get(CONF_DEVICE, "ipc"),
+                CONF_CHANNEL: camera.get(CONF_CHANNEL, 1),
             }
         return self.async_show_form(
             step_id="reconfigure",

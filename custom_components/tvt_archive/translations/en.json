@@ -41,7 +41,9 @@
           "username": "Username",
           "password": "Password",
           "port": "Port",
-          "recording_audio": "Recording audio"
+          "recording_audio": "Recording audio",
+          "device": "Device",
+          "channel": "DVR channel"
         }
       },
       "reauth_confirm": {
@@ -68,7 +70,9 @@
           "username": "Username",
           "password": "New password",
           "port": "Port",
-          "recording_audio": "Recording audio"
+          "recording_audio": "Recording audio",
+          "device": "Device",
+          "channel": "DVR channel"
         }
       },
       "hassio_confirm": {
@@ -155,6 +159,11 @@
             "name": "Used"
           }
         }
+      }
+    },
+    "camera": {
+      "live": {
+        "name": "Live"
       }
     }
   },

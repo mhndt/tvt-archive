@@ -56,11 +56,13 @@ From 0.9, setups that use the app keep working. To switch to the built-in bridge
 |---|---|
 | Camera name | Name shown in Home Assistant |
 | Address | Camera IP address or hostname |
-| Port | Normally 9008 |
+| Device | Camera (TCP 9008) or DVR (TCP 6036) |
+| DVR channel | Channel to add, for DVRs |
+| Port | Blank for the device default |
 | Username, Password | Camera account with playback permission |
 | Recording audio | Auto, Always expect audio, or Disabled |
 
-Each camera is its own entry under Settings > Devices & services > TVT Archive. Reconfigure changes its address or login, and Configure chooses motion sensors.
+Each camera, or DVR channel, is its own entry under Settings > Devices & services > TVT Archive. Reconfigure changes its address or login, and Configure chooses motion sensors.
 
 # Usage
 
@@ -115,8 +117,9 @@ Each camera is added as a device with these entities:
 | `sensor.<camera>_available_history` | Hours between the oldest and latest recording |
 | `sensor.<camera>_oldest_recording` | Start of the oldest recording on the card |
 | `sensor.<camera>_latest_recording` | End of the latest recording |
-| `sensor.<camera>_sd_card` | Normal, No SD card, Unformatted, Formatting, or Error, with total and used GB |
+| `sensor.<camera>_sd_card` | Normal, No SD card, Unformatted, Formatting, or Error, with total and used GB. Cameras only |
 | `sensor.<camera>_wifi_signal` | WiFi signal, with link rate and channel. Only on cameras connected over WiFi |
+| `camera.<camera>_live` | Live view and snapshot. DVR channels only |
 
 Sensors update every two minutes. WiFi signal updates every 15 minutes and never during playback, since reading it makes the camera scan for networks, which slows its connection for about two seconds. A missing or failed SD card appears under Settings > Repairs, and a rejected camera login asks to re-authenticate.
 
@@ -145,7 +148,7 @@ Settings are stored in `config.json`: in `/config/.storage/tvt_archive` for the 
 
 # Compatibility
 
-Tested with the TVT TD-C12. Other TVT cameras, recorders, and OEM devices may also work. If you test another model, please open an issue so it can be added here.
+Tested with the TVT TD-C12. TVT DVRs on TCP 6036 are supported but not yet tested on hardware. Please open an issue with results for other models.
 
 # Development
 

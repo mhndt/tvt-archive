@@ -35,12 +35,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from native6036 import DVR_PORT, TVT6036Client
 from native9008 import (
-    KIND_PLAYBACK_CONTINUE,
-    KIND_PLAYBACK_START,
-    KIND_PLAYBACK_START_RESPONSE,
-    KIND_RECORDED_MEDIA,
-    MEDIA_HEADER_SIZE,
     REC_TYPES,
     VIDEO_INDEX,
     TVT9008AuthError,
@@ -50,7 +46,7 @@ from native9008 import (
     posix_zone,
 )
 
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.3.0"
 BASE = Path(os.environ.get("TVT_ARCHIVE_BASE", "/opt/tvt-archive"))
 CONFIG_DIRECTORY = Path(
     os.environ.get(
@@ -460,7 +456,6 @@ FRAME_MAGIC = b"TF"
 FRAME_HEADER = struct.Struct("<2sBBQI")
 REC_INFO, REC_VIDEO, REC_AUDIO, REC_MARK, REC_END, REC_IDLE = 0, 1, 2, 3, 4, 5
 KEYFRAME_FLAG = 1
-BAG_END, END_EVENT = 2, 3
 STREAM_WINDOW_FRAMES = 150
 STREAM_IDLE_SECONDS = 20
 STREAM_PING_SECONDS = 5
@@ -696,9 +691,11 @@ def safe_camera(camera_id: str) -> dict[str, Any]:
         "id": camera_id,
         "name": str(item.get("name", camera_id)),
         "host": str(item["host"]),
-        "port": int(item.get("port", 9008)),
+        "port": int(item.get("port", DEVICES[device_kind(item)])),
         "username": str(item.get("username", "")),
         "recording_audio": recording_audio_mode(camera_id),
+        "device": device_kind(item),
+        **({"channel": int(item.get("channel", 1))} if device_kind(item) == "dvr" else {}),
     }
 
 
@@ -757,9 +754,15 @@ def normalize_camera_definition(
     )
     if recording_audio not in RECORDING_AUDIO_MODES:
         raise ValueError("Recording audio mode must be auto, on, or off")
-    port = int(payload.get("port", existing.get("port", 9008)))
+    device = str(payload.get("device", existing.get("device", "ipc"))).strip().lower()
+    if device not in DEVICES:
+        raise ValueError("Device must be ipc or dvr")
+    port = int(payload.get("port") or existing.get("port") or DEVICES[device])
     if not 1 <= port <= 65535:
         raise ValueError("Camera port must be between 1 and 65535")
+    channel = int(payload.get("channel", existing.get("channel", 1)))
+    if not 1 <= channel <= 64:
+        raise ValueError("Channel must be between 1 and 64")
     username = str(payload.get("username", existing.get("username", ""))).strip()
     supplied_password = payload.get("password")
     password = (
@@ -777,7 +780,19 @@ def normalize_camera_definition(
         "username": username,
         "password": password,
         "recording_audio": recording_audio,
+        **({"device": device, "channel": channel} if device == "dvr" else {}),
     }
+
+
+DEVICES = {"ipc": 9008, "dvr": DVR_PORT}
+
+
+def device_kind(item: dict[str, Any]) -> str:
+    return "dvr" if item.get("device") == "dvr" else "ipc"
+
+
+def dvr_channel(item: dict[str, Any]) -> int:
+    return int(item.get("channel", 1)) - 1
 
 
 def capture_environment(item: dict[str, Any], rule: str | None) -> dict[str, str]:
@@ -787,9 +802,11 @@ def capture_environment(item: dict[str, Any], rule: str | None) -> dict[str, str
     env.update(
         {
             "TVT_HOST": str(item.get("connect_host", item["host"])),
-            "TVT_PORT": str(item.get("connect_port", item.get("port", 9008))),
+            "TVT_PORT": str(_guard_key(item)[1]),
             "TVT_USER": str(item["username"]),
             "TVT_PASSWORD": str(item["password"]),
+            "TVT_DEVICE": device_kind(item),
+            "TVT_CHANNEL": str(dvr_channel(item)),
         }
     )
     return env
@@ -802,7 +819,7 @@ AUTH_FAILURES: dict[tuple[str, int, str, str], float] = {}
 def _guard_key(item: dict[str, Any]) -> tuple[str, int, str, str]:
     return (
         str(item.get("connect_host", item["host"])),
-        int(item.get("connect_port", item.get("port", 9008))),
+        int(item.get("connect_port", item.get("port", DEVICES[device_kind(item)]))),
         str(item["username"]),
         str(item["password"]),
     )
@@ -811,11 +828,8 @@ def _guard_key(item: dict[str, Any]) -> tuple[str, int, str, str]:
 STALLS: dict[tuple[str, int], float] = {}
 
 
-class _GuardedClient(TVT9008Client):
+class _Guard(TVT9008Client):
     """Holds off after a rejected login so the camera does not lock the account."""
-
-    def __init__(self, item: dict[str, Any]) -> None:
-        super().__init__(*_guard_key(item), timeout=8.0)
 
     def connect(self) -> None:
         key = (self.host, self.port, self.username, self.password)
@@ -832,8 +846,18 @@ class _GuardedClient(TVT9008Client):
         STALLS.pop((self.host, self.port), None)
 
 
+class _GuardedClient(_Guard):
+    def __init__(self, item: dict[str, Any]) -> None:
+        super().__init__(*_guard_key(item), timeout=8.0)
+
+
+class _GuardedDVRClient(_Guard, TVT6036Client):
+    def __init__(self, item: dict[str, Any]) -> None:
+        TVT6036Client.__init__(self, *_guard_key(item), timeout=8.0, channel=dvr_channel(item))
+
+
 def _metadata_client(item: dict[str, Any]) -> TVT9008Client:
-    return _GuardedClient(item)
+    return (_GuardedDVRClient if device_kind(item) == "dvr" else _GuardedClient)(item)
 
 
 def camera_stall(camera_id: str) -> float | None:
@@ -1188,10 +1212,12 @@ def test_camera_definition(item: dict[str, Any]) -> dict[str, Any]:
     with _metadata_client(item) as client:
         segments = client.search(start, now)
         dates = client.recording_dates()
+        info = getattr(client, "info", {})
     return {
         "online": True,
         "segments_found": len(segments),
         "recording_dates": len(dates),
+        **({"channels": info["channels"], "model": info.get("name", "")} if info else {}),
     }
 
 
@@ -1543,8 +1569,19 @@ def _stall_status(camera_id: str) -> dict[str, Any]:
     }
 
 
+def _recheck_stall(camera_id: str) -> None:
+    if camera_stall(camera_id) is None or _camera_in_use(camera_id):
+        return
+    try:
+        with _metadata_client(camera(camera_id)):
+            pass
+    except (OSError, EOFError, TimeoutError, TVT9008Error):
+        pass
+
+
 def get_status(camera_id: str, *, force: bool = False) -> dict[str, Any]:
     wifi = None
+    _recheck_stall(camera_id)
     try:
         try:
             with metadata_lock(camera_id), camera_client(camera_id) as client:
@@ -1713,57 +1750,29 @@ def get_thumbnail(camera_id: str, start: dt.datetime | None) -> Path:
         frame = b""
         request_id = next(THUMBNAIL_REQUEST_IDS)
         with camera_client(camera_id) as client:
-            client.send(
-                KIND_PLAYBACK_START,
-                request_id,
-                _range_body(start, start + dt.timedelta(seconds=60), zone),
+            client.start_playback(
+                request_id, *_epochs(start, start + dt.timedelta(seconds=60), zone)
             )
-            client.wait_for(KIND_PLAYBACK_START_RESPONSE, request_id, 10.0)
+            client.wait_playback_started(request_id, 10.0)
             deadline = time.monotonic() + 10
             while not frame and time.monotonic() < deadline and not _camera_in_use(camera_id):
                 try:
                     received = client.read_frame()
                 except TimeoutError:
                     continue
-                if received is None or received.kind != KIND_RECORDED_MEDIA:
+                event = client.media_event(received)
+                if event is None or event.stream_id != request_id:
                     continue
-                if received.request_id != request_id:
-                    continue
-                if received.body[:2] == b"\x00\x00" and received.body[3:4] == b"\x03":
+                if event.kind == "end":
                     break
-                kind, payload, _, keyframe = TVT9008Client._extract_media(received)
-                if kind == "video" and keyframe:
-                    frame = payload
+                if event.kind == "video" and event.keyframe:
+                    frame = event.payload
             client.stop_playback()
         if not frame:
             if _camera_in_use(camera_id):
                 raise ThumbnailBusy
             raise KeyError("No recording at this time")
-        jpeg = subprocess.run(
-            [
-                "ffmpeg",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "h264",
-                "-i",
-                "pipe:0",
-                "-frames:v",
-                "1",
-                "-vf",
-                "scale=-2:270",
-                "-q:v",
-                "5",
-                "-f",
-                "mjpeg",
-                "pipe:1",
-            ],
-            input=frame,
-            capture_output=True,
-            timeout=20,
-            check=True,
-        ).stdout
+        jpeg = h264_jpeg(frame, "scale=-2:270")
         THUMBS.mkdir(parents=True, exist_ok=True)
         temporary = path.with_suffix(".tmp")
         temporary.write_bytes(jpeg)
@@ -1771,6 +1780,87 @@ def get_thumbnail(camera_id: str, start: dt.datetime | None) -> Path:
     finally:
         lock.release()
     return path
+
+
+def h264_jpeg(frame: bytes, scale: str | None = None) -> bytes:
+    return subprocess.run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "h264",
+            "-i",
+            "pipe:0",
+            "-frames:v",
+            "1",
+            *(["-vf", scale] if scale else []),
+            "-q:v",
+            "5",
+            "-f",
+            "mjpeg",
+            "pipe:1",
+        ],
+        input=frame,
+        capture_output=True,
+        timeout=20,
+        check=True,
+    ).stdout
+
+
+LIVE_START_SECONDS = 10.0
+MJPEG_BOUNDARY = "frame"
+
+
+def live_client(camera_id: str) -> TVT6036Client:
+    item = camera(camera_id)
+    if device_kind(item) != "dvr":
+        raise ValueError("Live view needs a DVR channel")
+    client = _metadata_client(item)
+    client.connect()
+    return client
+
+
+def live_video(client: TVT6036Client, stop: Callable[[], bool]) -> Iterator[bytes]:
+    client.start_live()
+    client.request_keyframe()
+    deadline = time.monotonic() + LIVE_START_SECONDS
+    started = False
+    while not stop():
+        try:
+            event = client.media_event(client.read_frame())
+        except TimeoutError:
+            event = None
+        if event is None or event.kind != "video" or event.stream_id:
+            if not started and time.monotonic() > deadline:
+                raise TimeoutError("DVR sent no live video")
+            continue
+        if started or event.keyframe:
+            started = True
+            yield event.payload
+
+
+LIVE_SNAPSHOT_SECONDS = 30
+SNAPSHOTS: dict[str, tuple[float, bytes]] = {}
+SNAPSHOT_LOCKS: collections.defaultdict[str, threading.Lock] = collections.defaultdict(
+    threading.Lock
+)
+
+
+def live_snapshot(camera_id: str) -> bytes:
+    with SNAPSHOT_LOCKS[camera_id]:
+        taken, image = SNAPSHOTS.get(camera_id, (0.0, b""))
+        if image and time.monotonic() - taken < LIVE_SNAPSHOT_SECONDS:
+            return image
+        client = live_client(camera_id)
+        try:
+            frame = next(live_video(client, lambda: False))
+        finally:
+            client.close()
+        image = h264_jpeg(frame)
+        SNAPSHOTS[camera_id] = (time.monotonic(), image)
+        return image
 
 
 @functools.cache
@@ -3108,10 +3198,8 @@ def _drain(client: TVT9008Client, seconds: float, stop: threading.Event) -> None
             pass
 
 
-def _range_body(start: dt.datetime, stop: dt.datetime, zone: dt.tzinfo | None) -> bytes:
-    return TVT9008Client._playback_body(
-        int(start.replace(tzinfo=zone).timestamp()), int(stop.replace(tzinfo=zone).timestamp())
-    )
+def _epochs(start: dt.datetime, stop: dt.datetime, zone: dt.tzinfo | None) -> tuple[int, int]:
+    return int(start.replace(tzinfo=zone).timestamp()), int(stop.replace(tzinfo=zone).timestamp())
 
 
 def utc_offset_at(pts_us: int, zone: dt.tzinfo | None) -> int:
@@ -3146,7 +3234,7 @@ def _release_bag(session: FrameSession) -> None:
         session.bag_pending = False
         session.bags += 1
         try:
-            session.client.send(KIND_PLAYBACK_CONTINUE, session.request_id)
+            session.client.continue_playback(session.request_id)
         except OSError:
             pass
 
@@ -3162,10 +3250,8 @@ def _begin_seek(session: FrameSession) -> None:
         session.phase = "Seeking"
     # One playback per connection, as in NVMS; without the stop every seek leaks a stream.
     session.client.stop_playback()
-    session.client.send(
-        KIND_PLAYBACK_START,
-        session.pending_request_id,
-        _range_body(target, _end_of_day(target), session.zone),
+    session.client.start_playback(
+        session.pending_request_id, *_epochs(target, _end_of_day(target), session.zone)
     )
 
 
@@ -3183,6 +3269,7 @@ def _reconnect_seek(session: FrameSession) -> None:
     )
     old, session.client = session.client, None
     if old is not None:
+        old.stop_playback()
         old.close()
     client = _metadata_client(camera(session.camera_id))
     client.connect()
@@ -3192,11 +3279,7 @@ def _reconnect_seek(session: FrameSession) -> None:
         session.request_id = FIRST_REQUEST_ID - 1
         session.pending_request_id = FIRST_REQUEST_ID
         session.pending_since = time.monotonic()
-    client.send(
-        KIND_PLAYBACK_START,
-        FIRST_REQUEST_ID,
-        _range_body(target, _end_of_day(target), session.zone),
-    )
+    client.start_playback(FIRST_REQUEST_ID, *_epochs(target, _end_of_day(target), session.zone))
 
 
 def _switch_stream(session: FrameSession, transcoder: Transcoder | None) -> None:
@@ -3370,11 +3453,7 @@ def _resume_camera(session: FrameSession, slot: threading.BoundedSemaphore) -> N
         session.client = client
         session.phase = "Playing"
     if session.seek_to is None:
-        client.send(
-            KIND_PLAYBACK_START,
-            session.request_id,
-            _range_body(start, session.stop_at, session.zone),
-        )
+        client.start_playback(session.request_id, *_epochs(start, session.stop_at, session.zone))
 
 
 def _pump_frames(
@@ -3413,30 +3492,32 @@ def _pump_frames(
         except TimeoutError:
             _release_bag(session)
             continue
-        if frame is None or frame.kind != KIND_RECORDED_MEDIA:
+        event = client.media_event(frame)
+        if event is None:
             continue
-        if frame.request_id != session.request_id:
-            if frame.request_id != session.pending_request_id or session.seek_to is not None:
+        if event.stream_id != session.request_id:
+            if event.stream_id != session.pending_request_id or session.seek_to is not None:
                 continue
             _switch_stream(session, transcoder)
-        body = frame.body
-        if len(body) < MEDIA_HEADER_SIZE:
-            continue
-        marker = body[3]
-        if marker == BAG_END and body[:2] == b"\x00\x00":
+        if event.kind == "bag_end":
             session.bag_pending = True
             _release_bag(session)
             continue
-        if marker == END_EVENT and body[:2] == b"\x00\x00":
+        if event.kind == "end":
             session.status = "complete"
             session.phase = "End of the recording"
             return
-        media_type, payload, pts_us, keyframe = TVT9008Client._extract_media(frame)
+        media_type, payload, pts_us, keyframe = (
+            event.kind,
+            event.payload,
+            event.pts_us,
+            event.keyframe,
+        )
         if pts_us <= (session.video_floor_us if media_type == "video" else session.audio_floor_us):
             continue
         if media_type == "video":
             if not session.width:
-                session.width, session.height = struct.unpack_from("<II", body, 8)
+                session.width, session.height = event.width, event.height
                 session.status = "playing"
                 session.phase = "Playing"
                 session.wall_start = time.monotonic()
@@ -3507,8 +3588,8 @@ def run_frame_session(session: FrameSession) -> None:
         client.connect()
         session.client = client
         _drain(client, 1.5, session.stop_event)
-        client.send(KIND_PLAYBACK_START, session.request_id, _range_body(start, stop, session.zone))
-        client.wait_for(KIND_PLAYBACK_START_RESPONSE, session.request_id, 10.0)
+        client.start_playback(session.request_id, *_epochs(start, stop, session.zone))
+        client.wait_playback_started(session.request_id, 10.0)
         session.video = "copy" if session.request["quality"] == "original" else ENCODER
         if session.video != "copy":
             transcoder = Transcoder(session)
@@ -3733,7 +3814,7 @@ def authorized(header: str) -> bool:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "TVTArchiveBridge/1.2.1"
+    server_version = "TVTArchiveBridge/1.3.0"
     timeout = 60
 
     def log_message(self, fmt: str, *args: Any) -> None:
@@ -3927,6 +4008,66 @@ class Handler(BaseHTTPRequestHandler):
         cache = "private, max-age=3600, immutable"
         self._send_range(path, content_type, {"Cache-Control": cache}, head_only=head_only)
 
+    def _serve_live(self, camera_id: str) -> None:
+        client = live_client(camera_id)
+        process = subprocess.Popen(
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-fflags",
+                "nobuffer",
+                "-f",
+                "h264",
+                "-i",
+                "pipe:0",
+                "-an",
+                "-c:v",
+                "mjpeg",
+                "-q:v",
+                "5",
+                "-f",
+                "mpjpeg",
+                "-boundary_tag",
+                MJPEG_BOUNDARY,
+                "pipe:1",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        stop = threading.Event()
+
+        def feed() -> None:
+            try:
+                for frame in live_video(client, stop.is_set):
+                    process.stdin.write(frame)
+            except (OSError, ValueError, EOFError, TVT9008Error):
+                pass
+            finally:
+                with contextlib.suppress(OSError):
+                    process.stdin.close()
+
+        threading.Thread(target=feed, daemon=True).start()
+        self.send_response(200)
+        self.send_header("Content-Type", f"multipart/x-mixed-replace;boundary={MJPEG_BOUNDARY}")
+        self.send_header("Cache-Control", "no-store")
+        self._headers()
+        self.end_headers()
+        try:
+            while chunk := process.stdout.read1(65536):
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        except OSError:
+            pass
+        finally:
+            stop.set()
+            process.kill()
+            process.wait()
+            client.close()
+            LOG.info("Live %s closed", camera_id)
+
     def _route_get(self, *, head_only: bool = False) -> None:
         parsed, query = self._parse()
         path = parsed.path.rstrip("/") or "/"
@@ -3991,6 +4132,23 @@ class Handler(BaseHTTPRequestHandler):
                     {"Cache-Control": cache},
                     head_only=head_only,
                 )
+                return
+            match = re.fullmatch(r"/api/cameras/([^/]+)/live(\.jpg)?", path)
+            if match:
+                if match.group(2):
+                    image = live_snapshot(match.group(1))
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Content-Length", str(len(image)))
+                    self.send_header("Cache-Control", "no-store")
+                    self._headers()
+                    self.end_headers()
+                    if not head_only:
+                        self.wfile.write(image)
+                elif head_only:
+                    self._json({"ok": True}, head_only=True)
+                else:
+                    self._serve_live(match.group(1))
                 return
             match = re.fullmatch(r"/api/cameras/([^/]+)/(timeline|availability|status)", path)
             if match:

@@ -32,7 +32,6 @@ from .const import (
     DATA_FRONTEND_REGISTERED,
     DATA_STATIC_REGISTERED,
     DATA_VIEWS_REGISTERED,
-    DEFAULT_PORT,
     DOMAIN,
     PANEL_MODULE_PATH,
     PANEL_URL_PATH,
@@ -45,14 +44,14 @@ from .local import (
     async_local_bridge,
     bridge_data,
     bridge_key,
+    camera_key,
     camera_login,
-    camera_uid,
     is_builtin,
 )
 from .services import async_register_services
 
 _LOGGER = logging.getLogger(__name__)
-PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR]
+PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.CAMERA]
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 
@@ -142,7 +141,7 @@ async def _async_split(hass: HomeAssistant, entry: ConfigEntry, api: TVTArchiveA
     taken = {e.unique_id for e in hass.config_entries.async_entries(DOMAIN)}
     uids: list[str | None] = []
     for camera in cameras:
-        uid = camera_uid(camera["host"], camera.get("port", DEFAULT_PORT))
+        uid = camera_key(camera)
         uids.append(None if uid in taken else uid)
         taken.add(uid)
     for camera in cameras:

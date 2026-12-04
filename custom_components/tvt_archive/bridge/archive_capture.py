@@ -10,6 +10,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from native6036 import TVT6036Client
 from native9008 import TVT9008AuthError, TVT9008Client, TVT9008Error
 
 STOP = False
@@ -27,6 +28,15 @@ def required(name: str) -> str:
     return value
 
 
+def open_client(
+    host: str, port: int, username: str, password: str, timeout: float
+) -> TVT9008Client:
+    if os.environ.get("TVT_DEVICE") == "dvr":
+        channel = int(os.environ.get("TVT_CHANNEL", "0"))
+        return TVT6036Client(host, port, username, password, timeout=timeout, channel=channel)
+    return TVT9008Client(host, port, username, password, timeout=timeout)
+
+
 def capture(start: datetime, duration: int, directory: Path) -> int:
     host = required("TVT_HOST")
     port = int(os.environ.get("TVT_PORT", "9008"))
@@ -41,7 +51,7 @@ def capture(start: datetime, duration: int, directory: Path) -> int:
         if STOP:
             return 143
         try:
-            with TVT9008Client(host, port, username, password, timeout=timeout) as client:
+            with open_client(host, port, username, password, timeout) as client:
                 result = client.capture(
                     start, duration, directory, stop_requested=lambda: STOP, backup=backup
                 )

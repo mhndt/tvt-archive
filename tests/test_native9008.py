@@ -416,6 +416,15 @@ class NativePlaybackTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(native9008.TVT9008AuthError, r"code 2"):
                 client.connect()
+            client = native9008.TVT9008Client("camera", 9008, "user", "password")
+            client.wait_for = lambda *args, **kwargs: native9008.InnerFrame(
+                native9008.KIND_LOGIN_FAILED, native9008.LOGIN_REQUEST_ID, 3, b"\x03\x00\x00\x00"
+            )
+            with self.assertRaisesRegex(native9008.TVT9008LoginRefused, r"too many connections"):
+                client.connect()
+            self.assertFalse(
+                issubclass(native9008.TVT9008LoginRefused, native9008.TVT9008AuthError)
+            )
         finally:
             native9008.socket.create_connection = original
 
@@ -451,12 +460,21 @@ class NativePlaybackTests(unittest.TestCase):
                 self.closed = True
 
         fake = FakeSocket()
-        with unittest.mock.patch.object(
-            native9008.socket, "create_connection", lambda *args, **kwargs: fake
+        waits: list[float] = []
+        with (
+            unittest.mock.patch.object(
+                native9008.socket, "create_connection", lambda *args, **kwargs: fake
+            ),
+            unittest.mock.patch.object(native9008, "LOGIN_REPLY_SECONDS", 0.3),
         ):
             client = native9008.TVT9008Client("camera", 9008, "user", "password", timeout=0.2)
+            wait_for = client.wait_for
+            client.wait_for = lambda kind, request_id, timeout: (
+                waits.append(timeout) or wait_for(kind, request_id, timeout)
+            )
             with self.assertRaises(native9008.TVT9008LoginStalled) as caught:
                 client.connect()
+        self.assertEqual(waits, [0.3])
         self.assertIsInstance(caught.exception, TimeoutError)
         self.assertTrue(client.timed_out)
         self.assertTrue(fake.closed)

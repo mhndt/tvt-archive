@@ -130,6 +130,16 @@ class TVTArchiveApi:
         finally:
             response.release()
 
+    async def live_snapshot(self, camera_id: str) -> bytes:
+        response = await self._open(f"/api/cameras/{camera_id}/live.jpg", timeout=self.timeout)
+        try:
+            return await response.read()
+        finally:
+            response.release()
+
+    async def open_live(self, camera_id: str) -> ClientResponse:
+        return await self._open(f"/api/cameras/{camera_id}/live")
+
     async def create_session(self, camera_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         return await self.request("POST", f"/api/cameras/{camera_id}/sessions", json_data=payload)
 

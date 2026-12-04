@@ -3,7 +3,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
-import struct
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -52,6 +52,9 @@ os.environ.update(
 sys.path.insert(0, str(APP))
 bridge = importlib.import_module("bridge")
 native9008 = importlib.import_module("native9008")
+native6036 = importlib.import_module("native6036")
+sys.path.insert(0, str(ROOT / "tests"))
+test_native6036 = importlib.import_module("test_native6036")
 
 
 class BridgeTests(unittest.TestCase):
@@ -275,6 +278,167 @@ class BridgeTests(unittest.TestCase):
         with patch.object(native9008.TVT9008Client, "connect"):
             bridge._metadata_client(item).connect()
         self.assertEqual(bridge._stall_status("front_door"), {})
+
+    def test_status_rechecks_a_stall_seen_by_another_connection(self) -> None:
+        self.addCleanup(bridge.STALLS.clear)
+        item = bridge.camera("front_door")
+        stalled = native9008.TVT9008LoginStalled("Camera did not answer the login")
+        with patch.object(native9008.TVT9008Client, "connect", side_effect=stalled):
+            with self.assertRaises(TimeoutError):
+                bridge._metadata_client(item).connect()
+            bridge._recheck_stall("front_door")
+        self.assertIn("login_stalled", bridge._stall_status("front_door"))
+        with (
+            patch.object(native9008.TVT9008Client, "connect") as connect,
+            patch.object(bridge, "_camera_in_use", return_value=True),
+        ):
+            bridge._recheck_stall("front_door")
+        connect.assert_not_called()
+        self.assertIn("login_stalled", bridge._stall_status("front_door"))
+        with patch.object(native9008.TVT9008Client, "connect"):
+            bridge._recheck_stall("front_door")
+        self.assertEqual(bridge._stall_status("front_door"), {})
+        with patch.object(native9008.TVT9008Client, "connect") as connect:
+            bridge._recheck_stall("front_door")
+        connect.assert_not_called()
+
+    def test_dvr_camera_definition(self) -> None:
+        item = bridge.normalize_camera_definition(
+            {
+                "name": "Garage DVR",
+                "host": "192.0.2.20",
+                "username": "admin",
+                "password": "pw",
+                "device": "dvr",
+                "channel": 3,
+            }
+        )
+        self.assertEqual((item["device"], item["port"], item["channel"]), ("dvr", 6036, 3))
+        client = bridge._metadata_client(item)
+        self.assertIsInstance(client, native6036.TVT6036Client)
+        self.assertEqual((client.port, client.channel), (6036, 2))
+        env = bridge.capture_environment(item, None)
+        self.assertEqual(
+            (env["TVT_DEVICE"], env["TVT_CHANNEL"], env["TVT_PORT"]), ("dvr", "2", "6036")
+        )
+        ipc = bridge.normalize_camera_definition({**item, "device": "ipc", "port": None})
+        self.assertNotIn("device", ipc)
+        self.assertEqual(ipc["port"], 9008)
+        with self.assertRaises(ValueError):
+            bridge.normalize_camera_definition({**item, "channel": 0})
+        with self.assertRaises(ValueError):
+            bridge.normalize_camera_definition({**item, "device": "nvr"})
+
+    def test_dvr_connection_test(self) -> None:
+        dvr = test_native6036.FakeDVR()
+        dvr.start()
+        self.addCleanup(dvr.done.set)
+        self.addCleanup(dvr.server.close)
+        item = bridge.normalize_camera_definition(
+            {
+                "name": "Garage DVR",
+                "host": "127.0.0.1",
+                "port": dvr.port,
+                "username": "admin",
+                "password": "secret",
+                "device": "dvr",
+                "channel": 3,
+            }
+        )
+        result = bridge.test_camera_definition(item)
+        self.assertEqual(result["channels"], 4)
+        self.assertEqual(result["model"], "TD-2708")
+        self.assertEqual(result["recording_dates"], 1)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg")
+    def test_dvr_live_snapshot(self) -> None:
+        h264 = subprocess.run(
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=320x240:rate=25",
+                "-frames:v",
+                "1",
+                "-c:v",
+                "libx264",
+                "-f",
+                "h264",
+                "-",
+            ],
+            capture_output=True,
+            check=True,
+        ).stdout
+        dvr = test_native6036.FakeDVR(live=[b"\x00\x00\x00\x01\x41" + bytes(20), h264])
+        dvr.start()
+        self.addCleanup(dvr.done.set)
+        self.addCleanup(dvr.server.close)
+        item = bridge.normalize_camera_definition(
+            {
+                "id": "garage",
+                "name": "Garage",
+                "host": "127.0.0.1",
+                "port": dvr.port,
+                "username": "admin",
+                "password": "secret",
+                "device": "dvr",
+                "channel": 3,
+            }
+        )
+        self.addCleanup(bridge.SNAPSHOTS.clear)
+        with patch.dict(bridge.CAMERAS, {"garage": item}):
+            image = bridge.live_snapshot("garage")
+            self.assertIs(bridge.live_snapshot("garage"), image)
+            with self.assertRaisesRegex(ValueError, "DVR channel"):
+                bridge.live_client("front_door")
+        self.assertTrue(image.startswith(b"\xff\xd8"))
+        time.sleep(0.1)
+        kinds = [kind for kind, *_ in dvr.requests]
+        self.assertEqual(kinds[1:4], [0x201, 0x204, 0x102])
+
+    def test_dvr_stream_plays_to_the_end(self) -> None:
+        dvr = test_native6036.FakeDVR()
+        dvr.start()
+        self.addCleanup(dvr.done.set)
+        self.addCleanup(dvr.server.close)
+        item = bridge.normalize_camera_definition(
+            {
+                "id": "garage",
+                "name": "Garage",
+                "host": "127.0.0.1",
+                "port": dvr.port,
+                "username": "admin",
+                "password": "secret",
+                "device": "dvr",
+                "channel": 3,
+            }
+        )
+        start = test_native6036.START
+        session = bridge.FrameSession(
+            id="9" * 32,
+            camera_id="garage",
+            request={"start": start.isoformat(), "duration": 60, "quality": "original"},
+        )
+        with (
+            patch.dict(bridge.CAMERAS, {"garage": item}),
+            patch.dict(bridge.CAMERA_SESSION_SLOTS, {"garage": threading.BoundedSemaphore(1)}),
+            patch.object(bridge, "camera_zone", return_value=None),
+            patch.object(bridge, "should_release_bag", return_value=True),
+        ):
+            bridge.run_frame_session(session)
+        kinds = [kind for kind, _ in session.queue]
+        self.assertEqual(session.status, "complete")
+        self.assertEqual(kinds.count(bridge.REC_VIDEO), dvr.total_video)
+        self.assertGreater(kinds.count(bridge.REC_AUDIO), 0)
+        self.assertEqual(kinds[-1], bridge.REC_END)
+        self.assertEqual((session.width, session.height), (704, 576))
+        sent = [kind for kind, *_ in dvr.requests]
+        self.assertEqual(sent.count(test_native6036.native6036.KIND_PAUSE), 2)
+        self.assertEqual(sent.count(test_native6036.native6036.KIND_RESUME), 2)
 
     def test_reentered_login_is_tested_again(self) -> None:
         item = bridge.camera("front_door")
@@ -508,19 +672,19 @@ class BridgeTests(unittest.TestCase):
     def test_seek_stops_the_old_stream_first(self) -> None:
         sent: list[tuple[int, int]] = []
 
-        class Client:
+        class Client(native9008.TVT9008Client):
+            def __init__(self):
+                super().__init__("camera", 9008, "user", "password")
+
             def send(self, kind, request_id, body=b""):
                 sent.append((kind, request_id))
-
-            def stop_playback(self):
-                self.send(native9008.KIND_PLAYBACK_STOP, 0)
 
         stream = bridge.FrameSession(id="b" * 32, camera_id="front_door", request={})
         stream.client = Client()
         for minute in (1, 2):
             stream.seek_to = datetime(2026, 9, 5, 2, minute)
             bridge._begin_seek(stream)
-        stop, start = native9008.KIND_PLAYBACK_STOP, bridge.KIND_PLAYBACK_START
+        stop, start = native9008.KIND_PLAYBACK_STOP, native9008.KIND_PLAYBACK_START
         self.assertEqual(sent, [(stop, 0), (start, 12), (stop, 0), (start, 13)])
         self.assertEqual(stream.pending_target, datetime(2026, 9, 5, 2, 2))
 
@@ -530,6 +694,20 @@ class BridgeTests(unittest.TestCase):
         stream.seek_reconnects = bridge.STREAM_SEEK_RECONNECTS
         with self.assertRaises(TimeoutError):
             bridge._reconnect_seek(stream)
+
+    def test_seek_reconnect_stops_the_old_playback_first(self) -> None:
+        stream = bridge.FrameSession(id="d" * 32, camera_id="front_door", request={})
+        stream.pending_target = datetime(2026, 9, 5, 2, 0)
+        old = MagicMock()
+        stream.client = old
+        with (
+            patch.object(bridge, "_metadata_client") as client,
+            patch.object(bridge, "_drain"),
+        ):
+            bridge._reconnect_seek(stream)
+        self.assertEqual([call[0] for call in old.method_calls], ["stop_playback", "close"])
+        self.assertIs(stream.client, client.return_value)
+        client.return_value.connect.assert_called_once()
 
     def test_utc_offset_follows_the_timestamp(self) -> None:
         for month in (1, 7):
@@ -543,8 +721,7 @@ class BridgeTests(unittest.TestCase):
 
     def test_camera_times_use_the_camera_zone(self) -> None:
         zone = native9008.posix_zone("EET-2")
-        body = bridge._range_body(datetime(2026, 11, 8, 23, 52, 12), datetime(2026, 11, 9), zone)
-        start, stop = struct.unpack_from("<QQ", body, 12)
+        start, stop = bridge._epochs(datetime(2026, 11, 8, 23, 52, 12), datetime(2026, 11, 9), zone)
         self.assertEqual(start, int(datetime(2026, 11, 8, 21, 52, 12, tzinfo=UTC).timestamp()))
         self.assertEqual(stop - start, 468)
         self.addCleanup(bridge.CLOCKS.clear)

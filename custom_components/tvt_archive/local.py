@@ -24,12 +24,16 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .api import TVTArchiveApi
 from .const import (
+    CONF_CHANNEL,
+    CONF_DEVICE,
     CONF_MODE,
     CONF_RECORDING_AUDIO,
     CONF_TOKEN,
     CONF_URL,
     DEFAULT_PORT,
+    DEVICE_DVR,
     DOMAIN,
+    DVR_PORT,
     MODE_BUILTIN,
 )
 
@@ -178,17 +182,27 @@ def bridge_data(data: Mapping[str, Any]) -> dict[str, Any]:
 
 def camera_login(camera: Mapping[str, Any], password: str = "") -> dict[str, Any]:
     """Camera login kept in the entry, so the bridge can be repopulated."""
+    dvr = camera.get(CONF_DEVICE) == DEVICE_DVR
     login = {
         CONF_HOST: camera[CONF_HOST],
-        CONF_PORT: int(camera.get(CONF_PORT, DEFAULT_PORT)),
+        CONF_PORT: int(camera.get(CONF_PORT) or (DVR_PORT if dvr else DEFAULT_PORT)),
         CONF_USERNAME: camera.get(CONF_USERNAME, "admin"),
         CONF_RECORDING_AUDIO: camera.get(CONF_RECORDING_AUDIO, "auto"),
+        **(
+            {CONF_DEVICE: DEVICE_DVR, CONF_CHANNEL: int(camera.get(CONF_CHANNEL, 1))} if dvr else {}
+        ),
     }
     return {**login, CONF_PASSWORD: password} if password else login
 
 
-def camera_uid(host: str, port: int) -> str:
-    return f"{str(host).strip().lower()}:{int(port)}"
+def camera_uid(host: str, port: int, channel: int | None = None) -> str:
+    uid = f"{str(host).strip().lower()}:{int(port)}"
+    return f"{uid}/{int(channel)}" if channel else uid
+
+
+def camera_key(camera: Mapping[str, Any]) -> str:
+    login = camera_login(camera)
+    return camera_uid(login[CONF_HOST], login[CONF_PORT], login.get(CONF_CHANNEL))
 
 
 async def async_bridge_api(hass: HomeAssistant, data: Mapping[str, Any]) -> TVTArchiveApi:

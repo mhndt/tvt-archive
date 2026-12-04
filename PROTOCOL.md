@@ -173,3 +173,88 @@ NVMS also sends `0x00000907` with request ID `0` and an empty body when its play
 
 NVMS runs one playback per connection. To seek it sends `0x00000908` with request ID `0` and an empty body, then another `0x0000090B` with a new request ID and start time. Media for the old request ID is discarded.
 
+
+## DVR (TCP 6036)
+
+Older TVT DVRs use the same framing with a separate command set. Sources: NVMS Lite 2.1.4 `NetDeviceDVR.dll`, cross-checked against the TVT Linux SDK (`CDVRNetDevice_V3`).
+
+Differences from TCP 9008:
+
+```text
+third header word   1 (NVMS) or 4 (SDK) instead of 3
+fragments           "1111", length, "PACK", six uint32 chunk fields, chunk
+```
+
+| Operation | Request | Reply |
+|---|---:|---:|
+| Login | `0x00000101` | `0x00010001`, `0x00010002` |
+| Logout | `0x00000102` | — |
+| Live start, change, stop | `0x00000201`, `0x00000202`, `0x00000203` | — |
+| Key frame | `0x00000204` | — |
+| Search | `0x00000501` | `0x00050001`, `0x00050002` |
+| Playback | `0x00000502` | — |
+| Pause, resume | `0x00000504`, `0x00000505` | — |
+| Stop playback | `0x00000507` | — |
+| Playback check | `0x0000050C` | `0x00050003` |
+| Media | — | `0x0A000001` |
+| Alarm and record status | — | `0x09000001`–`0x09000008` |
+
+### Login
+
+120-byte body, credentials in plain text:
+
+```text
++0x00  uint32  connect type, 5 (NVMS) or 1 (SDK)
++0x08  username, up to 35 bytes
++0x2C  password, up to 35 bytes
++0x50  host name
++0x6C  6-byte MAC
++0x74  uint32  4
+```
+
+The 348-byte reply holds the channel count at `+0x50` (uint16), the device name at `+0x8C`, and firmware at `+0xB0`. A failed reply holds the same codes as TCP 9008.
+
+### Search and playback
+
+44-byte body:
+
+```text
++0x00  uint32  mode: 0 dates, 1 times, 2 events; 1 for playback
++0x04  uint32  request ID; stream ID for playback, pause, resume, and stop
++0x08  uint64  channel mask
++0x10  uint64  channel mask
++0x18  uint32  start, Unix seconds
++0x1C  uint32  stop, Unix seconds
++0x20  uint32  speed for pause and resume, 9 is normal; otherwise 0
++0x24  uint32  record types: 1 manual, 2 schedule, 4 motion, 8 sensor
+```
+
+Event replies are 16 bytes followed by 24-byte entries; entry fields 2, 4, and 5 are the record type, start, and stop. Date replies use 8-byte entries starting with day, month, and a uint16 year.
+
+Playback stream IDs start at 10. After `0x00000502`, NVMS sends `0x0000050C` and waits for `0x00050003`, whose first uint32 is 1000 when playback started; the SDK reports 1002 as no free playback streams.
+
+### Live
+
+36-byte body: uint32 0, then uint64 masks for main stream, sub stream, an unused stream, and audio. Each request carries the complete set.
+
+### Media
+
+A 60-byte header precedes the payload:
+
+```text
++0x00  uint32  key frame
++0x04  uint32  type: 1 video, 2 audio, 3 video format, 4 audio format (WAVEFORMATEX), 9 end
++0x08  uint32  payload length
++0x0C  uint32  width
++0x10  uint32  height
++0x18  uint32  channel
++0x24  uint32  flags: 0x20 main stream, 0x40 sub stream
++0x28  uint32  stream: 0 live, else the playback stream ID
++0x2C  int64   time, microseconds since the epoch
+```
+
+Type 9 ends a playback. Audio payloads made of 324-byte blocks carry a 4-byte prefix before each 320 bytes of samples, as on TCP 9008.
+
+The player paces playback with pause and resume; the DVR does not acknowledge either. The bridge pauses every 100 video frames and resumes on demand, matching the TCP 9008 bags.
+
+NVMS sends a heartbeat every 4 seconds on every device connection.
