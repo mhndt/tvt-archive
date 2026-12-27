@@ -772,6 +772,8 @@ class TVTArchivePanel extends HTMLElement {
     this._rangeStart = secToClock(this._selectedSec);
     this._rangeEnd = secToClock(Math.min(86399, this._selectedSec + 300));
     this._zoom = 1;
+    this._view = null;
+    this._viewSize = 0;
     this._recordingQuality = "original";
     this._mode = "recording";
     this._timeline = null;
@@ -838,8 +840,7 @@ class TVTArchivePanel extends HTMLElement {
     return new Date(value).toLocaleString(localeName(this._hass?.locale), {hour12: this._hour12});
   }
   _refreshTimes() {
-    const timeline = this.shadowRoot.getElementById("timeline");
-    if (timeline) { timeline.innerHTML = this._timelineHtml(); this._scrubTo(this._hoverX ?? null); }
+    this._refreshTimeline();
     this._updateStatusLine();
     this._setClock(secToClock(this._markerSec()));
   }
@@ -981,8 +982,7 @@ class TVTArchivePanel extends HTMLElement {
     if (!this._isPlaying()) {
       this._render();
     } else {
-      const timeline = this.shadowRoot.getElementById("timeline");
-      if (timeline) { timeline.innerHTML = this._timelineHtml(); this._scrubTo(this._hoverX ?? null); }
+      this._refreshTimeline();
       this._updateStatusLine();
     }
   }
@@ -999,7 +999,7 @@ class TVTArchivePanel extends HTMLElement {
       if (entry !== this._entryId) return;
       this._error = errorText(error);
     }
-    if (this._isPlaying()) this._renderStatusOnly(); else this._render();
+    this._renderStatusOnly();
     clearTimeout(this._statusTimer);
     this._statusTimer = setTimeout(() => this._loadStatus(), 120000);
   }
@@ -1028,7 +1028,7 @@ class TVTArchivePanel extends HTMLElement {
       if (start === null || stop === null || stop <= start) continue;
       html += `<div class="event" title="${$esc(event.type)} ${this._clockText(start)}–${this._clockText(stop)}" style="left:${(start/86400)*100}%;width:${((stop-start)/86400)*100}%"></div>`;
     }
-    html += `<div class="marker" style="left:${(this._selectedSec/86400)*100}%"></div><div class="scrub-line"></div><div class="scrub"></div></div>`;
+    html += `<div class="marker" style="left:${(this._markerSec()/86400)*100}%"></div><div class="scrub-line"></div><div class="scrub"></div></div>`;
     return html;
   }
 
@@ -1214,14 +1214,11 @@ class TVTArchivePanel extends HTMLElement {
       this._playRecording();
     });
     get("zoom")?.addEventListener("change", (event) => {
+      const marker = this._markerSec();
+      if (this._inView(marker)) this._view = marker / 86400;
       this._zoom = Number(event.target.value);
       this._persistState();
-      if (this._isPlaying()) {
-        const timeline = get("timeline");
-        if (timeline) { timeline.innerHTML = this._timelineHtml(); this._scrubTo(this._hoverX ?? null); }
-      } else {
-        this._render();
-      }
+      this._refreshTimeline();
     });
     get("refresh")?.addEventListener("click", async () => {
       this._message = "Refreshing…"; this._updateStatusLine();
@@ -1241,8 +1238,9 @@ class TVTArchivePanel extends HTMLElement {
         return;
       }
       this._resetDownloadResult();
+      if (!this._inView(seconds)) this._view = seconds / 86400;
       this._selectTime(seconds);
-      if (this._canSeek()) { this._updateSelection(); this._seekStream(this._selectedSec); return; }
+      if (this._canSeek()) { this._updateSelection(); this._showView(); this._seekStream(this._selectedSec); return; }
       await this._stopPlaybackSession();
       this._render();
     });
@@ -1258,6 +1256,9 @@ class TVTArchivePanel extends HTMLElement {
     });
     const timeline = get("timeline");
     if (!timeline) return;
+    if (this._scrubbing) { this._scrubbing = false; this._hoverX = null; }
+    timeline.addEventListener("scroll", () => { const view = this._viewport(); if (view?.size === this._viewSize) this._view = view.at; });
+    new ResizeObserver(() => this._showView()).observe(timeline);
     let drag = null;
     timeline.addEventListener("pointerdown", (event) => {
       if (event.button || !event.target.closest(".timeline-inner") || (event.pointerType !== "mouse" && !event.target.closest(".marker"))) return;
@@ -1268,7 +1269,7 @@ class TVTArchivePanel extends HTMLElement {
       event.preventDefault();
     });
     timeline.addEventListener("pointermove", (event) => {
-      if (!drag) { if (event.pointerType === "mouse") this._scrubTo(event.target.closest(".timeline-inner") ? event.clientX : null); return; }
+      if (!drag) { if (event.pointerType === "mouse" && (event.movementX || event.movementY)) this._scrubTo(event.target.closest(".timeline-inner") ? event.clientX : null); return; }
       if (event.pointerId !== drag.id) return;
       if (Math.abs(event.clientX - drag.x) > 4) drag.moved = true;
       const rect = timeline.getBoundingClientRect();
@@ -1293,7 +1294,33 @@ class TVTArchivePanel extends HTMLElement {
       const seconds = this._secondsAt(event.clientX);
       if (seconds !== null) this._pickTime(seconds);
     });
+    this._showView();
     this._scrubTo(this._hoverX ?? null);
+  }
+
+  _refreshTimeline() {
+    const timeline = this.shadowRoot.getElementById("timeline"); if (!timeline) return;
+    timeline.innerHTML = this._timelineHtml();
+    this._showView();
+    this._scrubTo(this._hoverX ?? null);
+  }
+
+  _viewport() {
+    const view = this.shadowRoot.getElementById("timeline")?.getBoundingClientRect(), inner = this.shadowRoot.querySelector(".timeline-inner")?.getBoundingClientRect();
+    if (!view || !inner?.width) return null;
+    return {left: view.left - inner.left, size: view.width, width: inner.width, at: (view.left + view.width / 2 - inner.left) / inner.width, half: view.width / inner.width / 2};
+  }
+
+  _inView(seconds) {
+    const view = this._viewport();
+    return Boolean(view) && Math.abs(seconds / 86400 - view.at) <= view.half;
+  }
+
+  _showView() {
+    const view = this._viewport(); if (!view) return;
+    this.shadowRoot.getElementById("timeline").scrollLeft += Math.round(((this._view ?? this._markerSec() / 86400) - view.at) * view.width);
+    this._view ??= this._viewport().at;
+    this._viewSize = view.size;
   }
 
   _secondsAt(x) {
@@ -1309,8 +1336,8 @@ class TVTArchivePanel extends HTMLElement {
     const seconds = this._secondsAt(x), width = tip.parentElement.clientWidth, left = (seconds / 86400) * width;
     tip.textContent = this._clockText(seconds);
     tip.classList.add("visible");
-    const view = tip.closest(".timeline"), half = tip.offsetWidth / 2 + 2;
-    tip.style.left = `${Math.max(view.scrollLeft + half, Math.min(Math.min(width, view.scrollLeft + view.clientWidth) - half, left))}px`;
+    const from = this._viewport().left, half = tip.offsetWidth / 2 + 2;
+    tip.style.left = `${Math.max(from + half, Math.min(Math.min(width, from + tip.closest(".timeline").clientWidth) - half, left))}px`;
     tip.classList.toggle("gap", !this._hasRecordingAt(seconds));
     line.style.left = `${(seconds / 86400) * 100}%`;
     line.classList.add("visible");
