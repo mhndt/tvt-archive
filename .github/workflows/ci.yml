@@ -91,7 +91,9 @@ jobs:
 
       - name: Home Assistant tests
         run: |
-          pip install pytest-homeassistant-custom-component home-assistant-frontend
+          pip install pytest-homeassistant-custom-component
+          constraints=$(python -c 'import homeassistant; print(homeassistant.__path__[0])')/package_constraints.txt
+          pip install -c "$constraints" pytest-homeassistant-custom-component home-assistant-frontend
           pytest -q
 
   addon:
