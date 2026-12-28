@@ -37,6 +37,7 @@ from typing import Any
 
 from native6036 import DVR_PORT, TVT6036Client
 from native9008 import (
+    MAX_FRAME_GAP_US,
     REC_TYPES,
     VIDEO_INDEX,
     TVT9008AuthError,
@@ -46,7 +47,7 @@ from native9008 import (
     posix_zone,
 )
 
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.3.2"
 BASE = Path(os.environ.get("TVT_ARCHIVE_BASE", "/opt/tvt-archive"))
 CONFIG_DIRECTORY = Path(
     os.environ.get(
@@ -159,13 +160,14 @@ def load_config(path: Path) -> dict[str, Any]:
         if isinstance(item, dict):
             for key in (
                 "archive_backend",
-                "channel",
                 "rtsp_port",
                 "rtsp_stream_type",
                 "rtsp_transport",
                 "rtsp_fps",
             ):
                 item.pop(key, None)
+            if item.get("device") != "dvr":
+                item.pop("channel", None)
     return config
 
 
@@ -671,10 +673,26 @@ def camera_lock(camera_id: str) -> threading.Lock:
         return CAMERA_LOCKS[camera_id]
 
 
+DVR_SESSION_SLOTS: collections.defaultdict[str, threading.BoundedSemaphore] = (
+    collections.defaultdict(lambda: threading.BoundedSemaphore(NATIVE_SESSION_LIMIT))
+)
+
+
+def device_key(camera_id: str) -> str:
+    with CONFIG_LOCK:
+        item = CAMERAS.get(camera_id)
+    if item is None or device_kind(item) != "dvr":
+        return camera_id
+    return f"dvr:{item.get('connect_host', item['host'])}:{_guard_key(item)[1]}"
+
+
 def camera_session_slot(camera_id: str) -> threading.BoundedSemaphore:
+    device = device_key(camera_id)
     with CONFIG_LOCK:
         if camera_id not in CAMERA_SESSION_SLOTS:
             raise KeyError(f"Unknown camera: {camera_id}")
+        if device != camera_id:
+            return DVR_SESSION_SLOTS[device]
         return CAMERA_SESSION_SLOTS[camera_id]
 
 
@@ -695,7 +713,7 @@ def safe_camera(camera_id: str) -> dict[str, Any]:
         "username": str(item.get("username", "")),
         "recording_audio": recording_audio_mode(camera_id),
         "device": device_kind(item),
-        **({"channel": int(item.get("channel", 1))} if device_kind(item) == "dvr" else {}),
+        **({"channel": int(item["channel"])} if item.get("channel") else {}),
     }
 
 
@@ -866,6 +884,7 @@ def camera_stall(camera_id: str) -> float | None:
 
 
 SHARED_IDLE_SECONDS = 300
+TCP_ESTABLISHED = 1
 
 
 @dataclasses.dataclass
@@ -889,6 +908,8 @@ def _connected(client: TVT9008Client) -> bool:
     sock = client.sock
     if sock is None:
         return False
+    if hasattr(socket, "TCP_INFO"):
+        return sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 1)[0] == TCP_ESTABLISHED
     timeout = sock.gettimeout()
     sock.settimeout(0)
     try:
@@ -906,7 +927,7 @@ def camera_client(camera_id: str) -> Iterator[TVT9008Client]:
     item = camera(camera_id)
     key = _guard_key(item)
     with SHARED_LOCK:
-        shared = SHARED_CLIENTS.setdefault(camera_id, _SharedClient())
+        shared = SHARED_CLIENTS.setdefault(device_key(camera_id), _SharedClient())
     with shared.lock:
         if shared.client is not None and (
             shared.key != key
@@ -920,6 +941,8 @@ def camera_client(camera_id: str) -> Iterator[TVT9008Client]:
             shared.client, shared.key = client, key
         client = shared.client
         try:
+            if device_kind(item) == "dvr":
+                client.select(dvr_channel(item))
             yield client
         except BaseException:
             shared.drop()
@@ -1267,7 +1290,7 @@ def update_camera_definition(camera_id: str, payload: dict[str, Any]) -> dict[st
     if camera_has_active_jobs(camera_id):
         raise ValueError("Wait for this camera's active playback/download job to finish")
     item = normalize_camera_definition(payload, existing, fixed_id=camera_id)
-    connection_keys = ("host", "port", "username", "password")
+    connection_keys = ("host", "port", "username", "password", "device", "channel")
     if payload.get("password") or any(item.get(k) != existing.get(k) for k in connection_keys):
         AUTH_FAILURES.pop(_guard_key(item), None)
         with camera_lock(camera_id):
@@ -1485,37 +1508,71 @@ def search_window(
     return result
 
 
-def get_timeline(camera_id: str, day: dt.date, *, force: bool = False) -> dict[str, Any]:
+def get_timeline(
+    camera_id: str, day: dt.date, *, force: bool = False, ttl: int = 60
+) -> dict[str, Any]:
     start = dt.datetime.combine(day, dt.time.min)
     stop = start + dt.timedelta(days=1)
     result = search_window(
-        camera_id, start, stop, cache_name=f"day-{day.isoformat()}", ttl=0 if force else 60
+        camera_id, start, stop, cache_name=f"day-{day.isoformat()}", ttl=0 if force else ttl
     )
     now = camera_now(camera_id)
     result["recording_now"] = day == now.date() and any(
         dt.datetime.fromisoformat(item["start"])
         <= now
-        <= dt.datetime.fromisoformat(item["stop"]) + dt.timedelta(seconds=120)
+        <= dt.datetime.fromisoformat(item["stop"]) + dt.timedelta(seconds=60 + ttl)
         for item in result["merged_ranges"]
     )
     return result
 
 
-def get_availability(camera_id: str, days: int) -> dict[str, Any]:
-    days = max(1, min(days, 180))
-    stop = dt.datetime.combine(camera_now(camera_id).date() + dt.timedelta(days=1), dt.time.min)
-    start = stop - dt.timedelta(days=days)
-    result = search_window(camera_id, start, stop, cache_name=f"availability-{days}", ttl=1800)
+def _recorded_dates(ranges: list[dict[str, str]]) -> list[str]:
     dates: set[str] = set()
-    for item in result["merged_ranges"]:
-        start_value = dt.datetime.fromisoformat(item["start"])
-        stop_value = dt.datetime.fromisoformat(item["stop"])
-        cursor = start_value.date()
-        end = (stop_value - dt.timedelta(microseconds=1)).date()
+    for item in ranges:
+        cursor = dt.datetime.fromisoformat(item["start"]).date()
+        end = (dt.datetime.fromisoformat(item["stop"]) - dt.timedelta(microseconds=1)).date()
         while cursor <= end:
             dates.add(cursor.isoformat())
             cursor += dt.timedelta(days=1)
-    result["days_with_recordings"] = sorted(dates)
+    return sorted(dates)
+
+
+OLDEST_DAY_SECONDS = 1800
+DVR_STATUS_SECONDS = 600
+
+
+def get_availability(camera_id: str, days: int, *, ttl: int = 60) -> dict[str, Any]:
+    days = max(1, min(days, 180))
+    day = dt.timedelta(days=1)
+    now = camera_now(camera_id)
+    today = dt.datetime.combine(now.date(), dt.time.min)
+    stop = today + day
+    start = stop - days * day
+
+    def search(begin: dt.datetime, end: dt.datetime, name: str, ttl: int) -> dict[str, Any]:
+        return search_window(camera_id, begin, end, cache_name=name, ttl=ttl)
+
+    name = f"history-{days}"
+    result = search(start, stop, name, max(60, int((now - today).total_seconds())))
+    latest = search(today, stop, f"day-{today.date()}", ttl)["raw_segments"]
+    past = _recorded_dates(merge_segments(result["raw_segments"], start, today)["merged_ranges"])
+    oldest: list[dict[str, Any]] = []
+    kept = start
+    for date in past[:3]:
+        begin = dt.datetime.fromisoformat(date)
+        kept = begin + day
+        oldest = search(begin, kept, f"day-{date}", OLDEST_DAY_SECONDS)["raw_segments"]
+        if oldest:
+            break
+    else:
+        if past:
+            result = search(start, stop, name, 0)
+            kept = start
+    middle = merge_segments(result["raw_segments"], kept, today)["merged_ranges"]
+    segments = [*oldest, *({**item, "type": "schedule"} for item in middle), *latest]
+    result.update(merge_segments(segments, start, stop))
+    dates = _recorded_dates(result["merged_ranges"])
+    result["days_with_recordings"] = dates
     result["day_count"] = len(dates)
     result["earliest"] = result["merged_ranges"][0]["start"] if result["merged_ranges"] else None
     result["latest"] = result["merged_ranges"][-1]["stop"] if result["merged_ranges"] else None
@@ -1538,7 +1595,52 @@ def _hold_back(playlist: bytes, seconds: int) -> bytes:
     )
 
 
-WIFI_POLL_SECONDS = 900
+SD_CARD_IDLE_SECONDS = 180
+SD_CARD_READ_SECONDS = 86400
+SD_CARD_IDLE: dict[str, float] = {}
+SD_CARD_DUE: dict[str, float] = {}
+SD_CARD_LISTED: set[str] = set()
+RECORDER_RETRY_SECONDS = 3600
+RECORDER_RETRY: dict[str, float] = {}
+
+
+def _recorder(camera_id: str, client: TVT9008Client) -> dict[str, bool] | None:
+    if time.monotonic() < RECORDER_RETRY.get(camera_id, 0.0):
+        return None
+    try:
+        return client.recorder()
+    except TimeoutError:
+        RECORDER_RETRY[camera_id] = time.monotonic() + RECORDER_RETRY_SECONDS
+        raise
+
+
+def _sd_card(camera_id: str, client: TVT9008Client) -> dict[str, Any]:
+    state = _recorder(camera_id, client)
+    now = time.monotonic()
+    if state and state["card"]:
+        SD_CARD_LISTED.add(camera_id)
+    if state is None or state["recording"]:
+        SD_CARD_IDLE.pop(camera_id, None)
+    elif (
+        not state["card"] and (camera_id in SD_CARD_LISTED or camera_id not in SD_CARD_DUE)
+    ) or now >= max(
+        SD_CARD_IDLE.setdefault(camera_id, now + SD_CARD_IDLE_SECONDS),
+        SD_CARD_DUE.get(camera_id, 0.0),
+    ):
+        SD_CARD_DUE[camera_id] = now + SD_CARD_READ_SECONDS
+        reading = client.sd_card()
+        if reading["status"] == "normal":
+            sizes = {key: reading[key] for key in ("total_gb", "used_gb")}
+            _remember_capability(camera_id, "sd_card", sizes)
+        else:
+            del SD_CARD_DUE[camera_id]
+        return reading
+    sizes = _read_camera_capabilities(camera_id).get("sd_card", {})
+    status = "normal" if state else "unknown"
+    return {"total_gb": None, "used_gb": None, **sizes, "status": status}
+
+
+WIFI_POLL_SECONDS = 3600
 WIFI_READINGS: dict[str, tuple[float, dict[str, Any] | None]] = {}
 
 
@@ -1581,11 +1683,12 @@ def _recheck_stall(camera_id: str) -> None:
 
 def get_status(camera_id: str, *, force: bool = False) -> dict[str, Any]:
     wifi = None
+    ttl = DVR_STATUS_SECONDS if device_kind(camera(camera_id)) == "dvr" else 60
     _recheck_stall(camera_id)
     try:
         try:
             with metadata_lock(camera_id), camera_client(camera_id) as client:
-                sd_card = client.sd_card()
+                sd_card = _sd_card(camera_id, client)
                 wifi = _wifi(camera_id, client)
         except TVT9008AuthError:
             raise
@@ -1595,8 +1698,16 @@ def get_status(camera_id: str, *, force: bool = False) -> dict[str, Any]:
             today = {"recorded_hours": 0, "recording_now": False, "merged_ranges": []}
             availability = {"available_history_hours": 0, "days_with_recordings": []}
         else:
-            today = get_timeline(camera_id, camera_now(camera_id).date(), force=force)
-            availability = get_availability(camera_id, int(PROCESSING.get("availability_days", 45)))
+            today = get_timeline(camera_id, camera_now(camera_id).date(), force=force, ttl=ttl)
+            availability = get_availability(
+                camera_id, int(PROCESSING.get("availability_days", 45)), ttl=ttl
+            )
+        if (
+            sd_card["status"] == "unknown"
+            and today["recording_now"]
+            and device_kind(camera(camera_id)) == "ipc"
+        ):
+            sd_card = {**sd_card, "status": "normal"}
         return {
             "camera": safe_camera(camera_id),
             "online": True,
@@ -1670,35 +1781,28 @@ def hold_thumbnails(seconds: float = THUMBNAIL_HOLD_SECONDS) -> None:
 def _camera_in_use(camera_id: str) -> bool:
     if time.monotonic() < thumbnail_hold_until:
         return True
+    return bool(_viewers(camera_id))
+
+
+def _viewers(camera_id: str) -> list[float]:
     now = time.time()
     with SESSIONS_LOCK:
-        return any(
-            value.camera_id == camera_id and not value.finished()
+        active = [
+            (value.camera_id, value.last_access)
             for value in FRAME_SESSIONS.values()
-        ) or any(
-            value.camera_id == camera_id
-            and value.status in ("queued", "running", "playing")
-            and now - value.last_access < 6
+            if not value.finished()
+        ]
+        active += [
+            (value.camera_id, value.last_access)
             for value in SESSIONS.values()
-        )
+            if value.status in ("queued", "running", "playing") and now - value.last_access < 6
+        ]
+    device = device_key(camera_id)
+    return [seen for viewer, seen in active if device_key(viewer) == device]
 
 
 def _viewer_seen(camera_id: str) -> float:
-    now = time.time()
-    with SESSIONS_LOCK:
-        frames = [
-            value.last_access
-            for value in FRAME_SESSIONS.values()
-            if value.camera_id == camera_id and not value.finished()
-        ]
-        streams = [
-            value.last_access
-            for value in SESSIONS.values()
-            if value.camera_id == camera_id
-            and value.status in ("queued", "running", "playing")
-            and now - value.last_access < 6
-        ]
-    return max(frames + streams, default=0.0)
+    return max(_viewers(camera_id), default=0.0)
 
 
 def _yield_to_viewers(camera_id: str) -> Callable[[], bool]:
@@ -1734,14 +1838,16 @@ def get_thumbnail(camera_id: str, start: dt.datetime | None) -> Path:
         latest = get_availability(camera_id, 2).get("latest")
         if not latest:
             raise KeyError("No recordings")
-        start = dt.datetime.fromisoformat(latest) - dt.timedelta(seconds=30)
+        start = dt.datetime.fromisoformat(latest) - dt.timedelta(seconds=90)
         start = start.replace(minute=start.minute - start.minute % 10, second=0)
     zone = camera_zone(camera_id)
-    name = f"{validated_camera_id(camera_id)}-{int(start.replace(tzinfo=zone).timestamp())}.jpg"
+    channel = safe_camera(camera_id).get("channel")
+    owner = validated_camera_id(camera_id) + (f"-ch{channel}" if channel else "")
+    name = f"{owner}-{int(start.replace(tzinfo=zone).timestamp())}.jpg"
     path = path_under(THUMBS, name)
     if path.exists():
         return path
-    lock = THUMBNAIL_LOCKS[camera_id]
+    lock = THUMBNAIL_LOCKS[device_key(camera_id)]
     lock.acquire(start, give_up)
     try:
         if path.exists():
@@ -1768,6 +1874,7 @@ def get_thumbnail(camera_id: str, start: dt.datetime | None) -> Path:
                 if event.kind == "video" and event.keyframe:
                     frame = event.payload
             client.stop_playback()
+            client.settle()
         if not frame:
             if _camera_in_use(camera_id):
                 raise ThumbnailBusy
@@ -1809,7 +1916,7 @@ def h264_jpeg(frame: bytes, scale: str | None = None) -> bytes:
     ).stdout
 
 
-LIVE_START_SECONDS = 10.0
+LIVE_START_SECONDS = 5.0
 MJPEG_BOUNDARY = "frame"
 
 
@@ -1823,22 +1930,25 @@ def live_client(camera_id: str) -> TVT6036Client:
 
 
 def live_video(client: TVT6036Client, stop: Callable[[], bool]) -> Iterator[bytes]:
-    client.start_live()
-    client.request_keyframe()
-    deadline = time.monotonic() + LIVE_START_SECONDS
     started = False
-    while not stop():
-        try:
-            event = client.media_event(client.read_frame())
-        except TimeoutError:
-            event = None
-        if event is None or event.kind != "video" or event.stream_id:
-            if not started and time.monotonic() > deadline:
-                raise TimeoutError("DVR sent no live video")
+    for sub_stream in (False, True):
+        if not client.start_live(sub_stream=sub_stream):
             continue
-        if started or event.keyframe:
-            started = True
-            yield event.payload
+        client.request_keyframe()
+        deadline = time.monotonic() + LIVE_START_SECONDS
+        while started or time.monotonic() < deadline:
+            if stop():
+                return
+            try:
+                event = client.media_event(client.read_frame())
+            except TimeoutError:
+                continue
+            if event is None or event.kind != "video" or event.stream_id:
+                continue
+            if started or event.keyframe:
+                started = True
+                yield event.payload
+    raise TimeoutError("DVR sent no live video; check that this user may view the channel")
 
 
 LIVE_SNAPSHOT_SECONDS = 30
@@ -2115,13 +2225,13 @@ def generate_job(job: Job) -> None:
         last_video = float(summary.get("last_video_time_us", 0))
         first_audio = float(summary.get("first_audio_time_us", 0))
         fps = float(summary.get("source_fps", 0) or 0)
-        if not 5 <= fps <= 120:
+        if not 1 <= fps <= 120:
             fps = (
                 (video_frames - 1) * 1_000_000 / (last_video - first_video)
                 if last_video > first_video
                 else 25.0
             )
-        if not 5 <= fps <= 120:
+        if not 1 <= fps <= 120:
             fps = 25.0
         offset_ms = (
             round((first_audio - first_video) / 1000)
@@ -2456,7 +2566,6 @@ TS_TABLES = _ts_section(0, bytes.fromhex("00b00d0001c100000001f000")) + _ts_sect
     bytes.fromhex("02b0120001c10000e100f0001be100f000"),
 )
 TS_TABLE_INTERVAL = 25
-MAX_FRAME_GAP_US = 2_000_000
 TIMING_WINDOW = 50
 
 
@@ -2728,16 +2837,8 @@ def _wait_for_capture_timing(
     latest: dict[str, Any] | None = None
 
     def measured_fps(value: dict[str, Any]) -> float:
-        frames = int(value.get("video_frames", 0) or 0)
-        first_video = int(value.get("first_video_time_us", 0) or 0)
-        last_video = int(value.get("last_video_time_us", 0) or 0)
-        span = last_video - first_video
-        if frames > 1 and span > 0:
-            direct = (frames - 1) * 1_000_000 / span
-            if 5.0 <= direct <= 120.0:
-                return direct
         reported = float(value.get("source_fps", 0) or 0)
-        return reported if 5.0 <= reported <= 120.0 else 0.0
+        return reported if 1.0 <= reported <= 120.0 else 0.0
 
     def result_from(value: dict[str, Any], *, fallback: bool = False) -> tuple[float, int, bool]:
         fps = measured_fps(value) or (25.0 if fallback else 0.0)
@@ -2809,7 +2910,9 @@ def _friendly_capture_error(detail: str, return_code: int | None = None) -> str:
     if "no route to host" in lower or "network is unreachable" in lower:
         return "Camera is temporarily unreachable on the LAN. The archive connection was retried but no route was available."
     if "connection refused" in lower:
-        return "Camera refused the archive connection. Check that the camera is online and TCP port 9008 is reachable."
+        return "Camera refused the archive connection. Check that it is online and its port is reachable."
+    if "no recording" in lower:
+        return "No recording at this time."
     if "timed out" in lower or "timeout" in lower:
         return "Camera archive connection timed out after automatic retries."
     if "login" in lower and ("reject" in lower or "failed" in lower):
@@ -3253,6 +3356,7 @@ def _begin_seek(session: FrameSession) -> None:
     session.client.start_playback(
         session.pending_request_id, *_epochs(target, _end_of_day(target), session.zone)
     )
+    session.pending_since = time.monotonic()
 
 
 def _reconnect_seek(session: FrameSession) -> None:
@@ -3280,6 +3384,7 @@ def _reconnect_seek(session: FrameSession) -> None:
         session.pending_request_id = FIRST_REQUEST_ID
         session.pending_since = time.monotonic()
     client.start_playback(FIRST_REQUEST_ID, *_epochs(target, _end_of_day(target), session.zone))
+    session.pending_since = time.monotonic()
 
 
 def _switch_stream(session: FrameSession, transcoder: Transcoder | None) -> None:
@@ -3642,11 +3747,12 @@ def run_frame_session(session: FrameSession) -> None:
 
 def _stop_viewers(camera_id: str) -> None:
     """The newest viewer of a full camera wins; downloads keep their place in the queue."""
+    device = device_key(camera_id)
     viewers = sorted(
         (
             other
             for other in [*FRAME_SESSIONS.values(), *SESSIONS.values()]
-            if other.camera_id == camera_id
+            if device_key(other.camera_id) == device
             and other.status in ("queued", "running", "playing")
             and not other.stop_event.is_set()
         ),
@@ -3814,7 +3920,7 @@ def authorized(header: str) -> bool:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "TVTArchiveBridge/1.3.1"
+    server_version = "TVTArchiveBridge/1.3.2"
     timeout = 60
 
     def log_message(self, fmt: str, *args: Any) -> None:

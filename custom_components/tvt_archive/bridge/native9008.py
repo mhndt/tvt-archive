@@ -49,6 +49,7 @@ NATIVE_CAPTURE_DEADLINE_FACTOR = max(
     2.0, min(float(os.environ.get("TVT_ARCHIVE_NATIVE_CAPTURE_DEADLINE_FACTOR", "6")), 10.0)
 )
 KIND_RECORDED_MEDIA = 0x01000C05
+MAX_FRAME_GAP_US = 2_000_000
 VIDEO_INDEX = struct.Struct("<IQ")
 
 LOGIN_REQUEST_ID = 0x00000105
@@ -79,6 +80,10 @@ class TVT9008LoginStalled(TVT9008Error, TimeoutError):
 
 
 class TVT9008LoginRefused(TVT9008Error):
+    pass
+
+
+class TVT9008FinalError(TVT9008Error):
     pass
 
 
@@ -135,6 +140,8 @@ class CaptureSummary:
     last_audio_time_us: int = 0
     keyframes: int = 0
     gop_us: int = 0
+    timed_frames: int = 0
+    timed_us: int = 0
     fragmented_objects: int = 0
     fragment_chunks: int = 0
     housekeeping_frames: int = 0
@@ -158,6 +165,9 @@ class CaptureSummary:
             "last_audio_relative_us": 0,
             "keyframes": self.keyframes,
             "gop_seconds": round(self.gop_us / 1_000_000, 3),
+            "source_fps": self.timed_frames * 1_000_000 / self.timed_us
+            if self.timed_us > 0
+            else 25.0,
             "fragmented_objects": self.fragmented_objects,
             "fragment_chunks": self.fragment_chunks,
             "housekeeping_frames": self.housekeeping_frames,
@@ -467,6 +477,8 @@ def _atomic_json(path: Path, value: dict[str, object]) -> None:
 
 
 class TVT9008Client:
+    end_is_final = False
+
     def __init__(
         self, host: str, port: int, username: str, password: str, timeout: float = 8.0
     ) -> None:
@@ -606,6 +618,16 @@ class TVT9008Client:
         )
         return sorted(dates)
 
+    def recorder(self) -> dict[str, bool] | None:
+        text = _strip_http(self.config_command("GetAlarmStatus").body).decode(errors="replace")
+        recording = re.search(r"<recStatusInfo[^>]*>\s*(true|false)", text)
+        if recording is None:
+            return None
+        return {
+            "recording": recording.group(1) == "true",
+            "card": bool(re.search(r"<enum>\s*SdCard\s*</enum>", text)),
+        }
+
     def sd_card(self) -> dict[str, object]:
         text = _strip_http(self.config_command("GetSdCardStatus").body).decode(errors="replace")
         status = re.search(r"<status[^>]*>([^<]+)</status>", text)
@@ -710,6 +732,9 @@ class TVT9008Client:
             media_type, frame.request_id, payload, timestamp_us, keyframe, width, height
         )
 
+    def settle(self) -> None:
+        pass
+
     def stop_playback(self) -> None:
         try:
             self.send(KIND_PLAYBACK_STOP, STOP_REQUEST_ID)
@@ -779,14 +804,6 @@ class TVT9008Client:
 
         def write_timing() -> None:
             value = summary.as_dict()
-            value["source_fps"] = (
-                (summary.video_frames - 1)
-                * 1_000_000
-                / (summary.last_video_time_us - summary.first_video_time_us)
-                if summary.video_frames > 1
-                and summary.last_video_time_us > summary.first_video_time_us
-                else 25.0
-            )
             value["captured_seconds"] = (
                 max(
                     0.0,
@@ -849,14 +866,19 @@ class TVT9008Client:
                     self.continue_playback(request_id)
                     summary.continuation_commands += 1
                     continue
-                if event.kind == "end" and summary.video_frames:
-                    break
+                if event.kind == "end":
+                    if summary.video_frames:
+                        break
+                    if self.end_is_final:
+                        raise TVT9008FinalError("No recording in this range")
                 media_type, payload, timestamp_us, keyframe = (
                     event.kind,
                     event.payload,
                     event.pts_us,
                     event.keyframe,
                 )
+                if self.end_is_final and media_type == "video" and timestamp_us >= target_end_us:
+                    break
                 if media_type == "video":
                     video.write(payload)
                     index.write(VIDEO_INDEX.pack(len(payload), timestamp_us))
@@ -870,6 +892,9 @@ class TVT9008Client:
                         summary.keyframes += 1
                     if not summary.first_video_time_us:
                         summary.first_video_time_us = timestamp_us
+                    elif abs(timestamp_us - summary.last_video_time_us) <= MAX_FRAME_GAP_US:
+                        summary.timed_frames += 1
+                        summary.timed_us += timestamp_us - summary.last_video_time_us
                     summary.last_video_time_us = timestamp_us
                 elif media_type == "audio":
                     audio.write(payload)

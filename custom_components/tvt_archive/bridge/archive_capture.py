@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 from native6036 import TVT6036Client
-from native9008 import TVT9008AuthError, TVT9008Client, TVT9008Error
+from native9008 import TVT9008AuthError, TVT9008Client, TVT9008Error, TVT9008FinalError
 
 STOP = False
 
@@ -60,7 +60,7 @@ def capture(start: datetime, duration: int, directory: Path) -> int:
             if result.video_frames < 2 or result.video_bytes <= 0:
                 raise RuntimeError(f"Capture returned {result.video_frames} video frames")
             return 0
-        except TVT9008AuthError:
+        except (TVT9008AuthError, TVT9008FinalError):
             raise
         except (OSError, EOFError, TimeoutError, TVT9008Error) as error:
             last_error = error

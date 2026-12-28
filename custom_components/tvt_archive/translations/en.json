@@ -174,7 +174,7 @@
     },
     "camera_stalled": {
       "title": "{camera} stopped answering logins",
-      "description": "{camera} accepts connections but no longer answers logins, so its recordings can't be read. {detail}."
+      "description": "{camera} accepts connections but no longer answers logins. Its recordings can't be read, and it has probably stopped recording. {detail}."
     },
     "ffmpeg_missing": {
       "title": "TVT Archive needs ffmpeg",

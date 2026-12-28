@@ -20,6 +20,7 @@ from .const import (
     CONF_DEVICE,
     CONF_RECORDING_AUDIO,
     DEFAULT_PORT,
+    DEVICE_DVR,
     DOMAIN,
 )
 
@@ -58,6 +59,10 @@ class TVTArchiveCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             camera = next((c for c in cameras if str(c.get("id")) == self.camera_id), None)
             if camera is None:
                 camera = await self._async_restore()
+            channel = self.config_entry.data.get(CONF_CHANNEL)
+            if channel and camera.get(CONF_DEVICE) == DEVICE_DVR and not camera.get(CONF_CHANNEL):
+                result = await self.api.update_camera(self.camera_id, {CONF_CHANNEL: channel})
+                camera = result["camera"]
             try:
                 status = await self.api.status(self.camera_id)
             except TVTArchiveAuthError:

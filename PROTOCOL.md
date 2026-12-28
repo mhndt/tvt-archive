@@ -77,7 +77,11 @@ The body begins with a 64-byte NUL-padded ASCII command name.
 
 ### Capabilities
 
-`GetRecordType` lists the recording types the camera supports, as `item` elements. `GetSdCardStatus` returns `status` (`normal`, `no card`, `unformat`, `formatting`, `format fail`, and others) with `totalSize` and `usedSize` in MB.
+`GetRecordType` lists the recording types the camera supports, as `item` elements.
+
+`GetAlarmStatus` returns `recStatusInfo` (`true` while recording) and lists `SdCard` only when the card is usable. It does not touch the card.
+
+`GetSdCardStatus` returns `status` (`normal`, `no card`, `unformat`, `formatting`, `format fail`, and others) with `totalSize` and `usedSize` in MB. On firmware 4.2.1, reading the free space while the recorder opens its next file can deadlock the recorder and the command worker: recording stops and logins go unanswered until the camera restarts. The bridge sends it only when nothing is recording.
 
 Some firmware returns unquoted attribute values in these replies, such as `count=6`, so they are not always well-formed XML.
 
@@ -176,7 +180,7 @@ NVMS runs one playback per connection. To seek it sends `0x00000908` with reques
 
 ## DVR (TCP 6036)
 
-Older TVT DVRs use the same framing with a separate command set. Sources: NVMS Lite 2.1.4 `NetDeviceDVR.dll`, cross-checked against the TVT Linux SDK (`CDVRNetDevice_V3`).
+Older TVT DVRs use the same framing with a separate command set. Sources: DVR firmware 3.4.5, cross-checked against NVMS Lite 2.1.4 `NetDeviceDVR.dll` and the TVT Linux SDK (`CDVRNetDevice_V3`).
 
 Differences from TCP 9008:
 
@@ -193,9 +197,11 @@ fragments           "1111", length, "PACK", six uint32 chunk fields, chunk
 | Key frame | `0x00000204` | — |
 | Search | `0x00000501` | `0x00050001`, `0x00050002` |
 | Playback | `0x00000502` | — |
-| Pause, resume | `0x00000504`, `0x00000505` | — |
+| Pause, play, fast forward, rewind | `0x00000503`, `0x00000504`, `0x00000505`, `0x00000506` | — |
 | Stop playback | `0x00000507` | — |
-| Playback check | `0x0000050C` | `0x00050003` |
+| Lock, unlock, delete recordings | `0x00000508`, `0x00000509`, `0x0000050A` | — |
+| Playback acknowledgement | `0x0000050B` | — |
+| Start result | `0x0000050C` | `0x00050003` |
 | Media | — | `0x0A000001` |
 | Alarm and record status | — | `0x09000001`–`0x09000008` |
 
@@ -220,18 +226,20 @@ The 348-byte reply holds the channel count at `+0x50` (uint16), the device name 
 
 ```text
 +0x00  uint32  mode: 0 dates, 1 times, 2 events; 1 for playback
-+0x04  uint32  request ID; stream ID for playback, pause, resume, and stop
++0x04  uint32  request ID; stream ID for playback commands
 +0x08  uint64  channel mask
 +0x10  uint64  channel mask
 +0x18  uint32  start, Unix seconds
 +0x1C  uint32  stop, Unix seconds
-+0x20  uint32  speed for pause and resume, 9 is normal; otherwise 0
++0x20  uint32  frame index for the acknowledgement; otherwise 0
 +0x24  uint32  record types: 1 manual, 2 schedule, 4 motion, 8 sensor
 ```
 
-Event replies are 16 bytes followed by 24-byte entries; entry fields 2, 4, and 5 are the record type, start, and stop. Date replies use 8-byte entries starting with day, month, and a uint16 year.
+Event replies are 16 bytes followed by 24-byte entries; entry fields 2, 4, and 5 are the record type (low four bits), start, and stop. Date replies use 8-byte entries starting with day, month, and a uint16 year.
 
-Playback stream IDs start at 10. After `0x00000502`, NVMS sends `0x0000050C` and waits for `0x00050003`, whose first uint32 is 1000 when playback started; the SDK reports 1002 as no free playback streams.
+Playback stream IDs start at 10. `0x0000050C` after `0x00000502` or `0x00000201` returns `0x00050003`, whose first uint32 is 1000 when the stream started and 1002 when the DVR has no free streams. A user without playback rights for the channel still gets 1000, followed by no media.
+
+Firmware 3.4.5 filters outgoing frames of channels above 32 by the bit of the next channel (`PUB_HasBit64` subtracts 31 instead of 32), so playback and live requests for those channels set both bits. Frames of the next channel are not sent but still count towards the acknowledgement window, so the bridge acknowledges further ahead while such a channel is silent. The last channel of a DVR with more than 32 channels cannot be streamed.
 
 ### Live
 
@@ -248,13 +256,14 @@ A 60-byte header precedes the payload:
 +0x0C  uint32  width
 +0x10  uint32  height
 +0x18  uint32  channel
++0x20  uint32  frame index
 +0x24  uint32  flags: 0x20 main stream, 0x40 sub stream
 +0x28  uint32  stream: 0 live, else the playback stream ID
 +0x2C  int64   time, microseconds since the epoch
 ```
 
-Type 9 ends a playback. Audio payloads made of 324-byte blocks carry a 4-byte prefix before each 320 bytes of samples, as on TCP 9008.
+Type 9 ends a playback and is matched by stream only; its channel is 0 when the range holds no footage. Audio payloads made of 324-byte blocks carry a 4-byte prefix before each 320 bytes of samples, as on TCP 9008.
 
-The player paces playback with pause and resume; the DVR does not acknowledge either. The bridge pauses every 100 video frames and resumes on demand, matching the TCP 9008 bags.
+The DVR stops sending 25 frames per channel past the last acknowledged frame index. The bridge acknowledges every 8 frames, and withholds the acknowledgement after 100 video frames until the player needs more, matching the TCP 9008 bags.
 
 NVMS sends a heartbeat every 4 seconds on every device connection.

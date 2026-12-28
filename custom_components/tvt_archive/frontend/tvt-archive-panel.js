@@ -1167,7 +1167,7 @@ class TVTArchivePanel extends HTMLElement {
           <div class="stat"><span>Recording</span><b id="stat-recording">${$esc(values.recording)}</b></div><div class="stat"><span>Recorded today</span><b id="stat-today">${$esc(values.today)}</b></div>
           <div class="stat"><span>Available history</span><b id="stat-history">${$esc(values.history)}</b></div>
 <div class="stat"><span>Encoding</span><b id="stat-video">${$esc(values.video)}</b></div>
-          <div class="stat"><span>Oldest recording</span><b id="stat-oldest">${$esc(values.oldest)}</b></div><div class="stat"><span>Latest recording</span><b id="stat-latest">${$esc(values.latest)}</b></div><div class="stat"><span>SD card</span><b id="stat-sd">${$esc(values.sd)}</b></div>
+          <div class="stat"><span>Oldest recording</span><b id="stat-oldest">${$esc(values.oldest)}</b></div><div class="stat"><span>Latest recording</span><b id="stat-latest">${$esc(values.latest)}</b></div>${this._camera?.device === "dvr" ? "" : `<div class="stat"><span>SD card</span><b id="stat-sd">${$esc(values.sd)}</b></div>`}
         </div>
       </div>
       <div class="card timeline-card"><div id="timeline" class="timeline">${this._timelineHtml()}</div></div>

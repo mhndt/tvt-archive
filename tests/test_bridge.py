@@ -4,6 +4,8 @@ import importlib
 import json
 import os
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -94,12 +96,18 @@ class BridgeTests(unittest.TestCase):
                 json.dumps(
                     {
                         "server": {"token": "t"},
-                        "cameras": [{"id": "a", "archive_backend": "rtsp", "rtsp_port": 554}],
+                        "cameras": [
+                            {"id": "a", "archive_backend": "rtsp", "rtsp_port": 554, "channel": 2},
+                            {"id": "b", "device": "dvr", "channel": 5},
+                        ],
                     }
                 ),
                 encoding="utf-8",
             )
-            self.assertEqual(bridge.load_config(path)["cameras"], [{"id": "a"}])
+            self.assertEqual(
+                bridge.load_config(path)["cameras"],
+                [{"id": "a"}, {"id": "b", "device": "dvr", "channel": 5}],
+            )
 
     def test_authorization_requires_bearer_header(self) -> None:
         self.assertTrue(bridge.authorized("Bearer test-token"))
@@ -245,6 +253,7 @@ class BridgeTests(unittest.TestCase):
         self.addCleanup(bridge.SHARED_CLIENTS.clear)
         with patch.object(bridge, "_metadata_client") as client:
             client.return_value.timed_out = False
+            client.return_value.sock.getsockopt.return_value = b"\x01"
             for _ in range(3):
                 with bridge.camera_client("front_door") as used:
                     used.sd_card()
@@ -398,10 +407,111 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue(image.startswith(b"\xff\xd8"))
         time.sleep(0.1)
         kinds = [kind for kind, *_ in dvr.requests]
-        self.assertEqual(kinds[1:4], [0x201, 0x204, 0x102])
+        self.assertEqual(kinds[1:5], [0x201, 0x50C, 0x204, 0x102])
+
+    def dvr_channels(self, dvr, count: int = 4) -> None:
+        dvr.start()
+        self.addCleanup(dvr.done.set)
+        self.addCleanup(dvr.server.close)
+        self.addCleanup(lambda: [shared.drop() for shared in bridge.SHARED_CLIENTS.values()])
+        self.addCleanup(bridge.SHARED_CLIENTS.clear)
+        items = {
+            f"ch{number}": bridge.normalize_camera_definition(
+                {
+                    "id": f"ch{number}",
+                    "name": f"Channel {number}",
+                    "host": "127.0.0.1",
+                    "port": dvr.port,
+                    "username": "admin",
+                    "password": "secret",
+                    "device": "dvr",
+                    "channel": number,
+                }
+            )
+            for number in range(1, count + 1)
+        }
+        for target, value in (
+            (bridge.CAMERAS, items),
+            (bridge.CAMERA_SESSION_SLOTS, {key: threading.BoundedSemaphore(1) for key in items}),
+            (bridge.METADATA_LOCKS, {key: threading.Lock() for key in items}),
+            (bridge.CAMERA_LOCKS, {key: threading.Lock() for key in items}),
+        ):
+            patcher = patch.dict(target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    @unittest.skipUnless(hasattr(socket, "TCP_INFO"), "TCP_INFO")
+    def test_dead_connection_with_unread_data_is_noticed(self) -> None:
+        for reset in (False, True):
+            with self.subTest(reset=reset), socket.create_server(("127.0.0.1", 0)) as server:
+                sock = socket.create_connection(server.getsockname())
+                self.addCleanup(sock.close)
+                peer, _ = server.accept()
+                peer.sendall(b"1111\x00\x00\x00\x00")
+                client = MagicMock(sock=sock)
+                self.assertTrue(bridge._connected(client))
+                if reset:
+                    peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                peer.close()
+                time.sleep(0.05)
+                self.assertFalse(bridge._connected(client))
+
+    def test_dvr_channels_share_one_connection(self) -> None:
+        dvr = test_native6036.FakeDVR(channels=16)
+        self.dvr_channels(dvr, 16)
+        now = test_native6036.START.replace(hour=11)
+        with (
+            patch.object(bridge, "camera_now", return_value=now),
+            patch.object(bridge, "camera_rule", return_value=None),
+        ):
+            for _ in range(3):
+                for number in range(1, 17):
+                    status = bridge.get_status(f"ch{number}")
+                    self.assertTrue(status["online"])
+                    self.assertEqual(status["timeline_today"]["recorded_hours"], 0.17)
+                    self.assertEqual(status["sd_card"]["status"], "unknown")
+        self.assertEqual(dvr.connections, 1)
+        masks = [
+            test_native6036.native6036.COMMAND.unpack(body)[2]
+            for kind, _, _, body in dvr.requests
+            if kind == 0x501
+        ]
+        self.assertEqual(set(masks), {1 << channel for channel in range(16)})
+        self.assertEqual(len(masks), 32)
+        self.assertLessEqual(set(dvr.kinds()), dvr.ALLOWED)
+
+    def test_dvr_channel_change_is_checked(self) -> None:
+        dvr = test_native6036.FakeDVR(channels=4)
+        self.dvr_channels(dvr, 2)
+        lost = dict(bridge.CAMERAS["ch2"])
+        lost.pop("channel")
+        with patch.dict(bridge.CAMERAS, {"ch2": lost}), patch.object(bridge, "persist_camera_map"):
+            self.assertNotIn("channel", bridge.safe_camera("ch2"))
+            bridge.update_camera_definition("ch2", {"channel": 4})
+            saved = bridge.persist_camera_map.call_args.args[0]
+            self.assertEqual(saved["ch2"]["channel"], 4)
+            with self.assertRaisesRegex(native9008.TVT9008Error, "4 channels"):
+                bridge.update_camera_definition("ch2", {"channel": 5})
+
+    def test_dvr_channels_share_one_playback_slot(self) -> None:
+        self.dvr_channels(test_native6036.FakeDVR())
+        self.assertIs(bridge.camera_session_slot("ch1"), bridge.camera_session_slot("ch2"))
+        self.assertIsNot(
+            bridge.camera_session_slot("ch1"), bridge.camera_session_slot("front_door")
+        )
+        session = bridge.FrameSession(id="7" * 32, camera_id="ch2", request={})
+        with patch.dict(bridge.FRAME_SESSIONS, {session.id: session}):
+            self.assertTrue(bridge._camera_in_use("ch1"))
+            self.assertFalse(bridge._camera_in_use("front_door"))
+            self.assertEqual(bridge._viewer_seen("ch3"), session.last_access)
+            bridge._stop_viewers("front_door")
+            self.assertFalse(session.stop_event.is_set())
+            bridge._stop_viewers("ch4")
+            self.assertTrue(session.stop_event.is_set())
+        self.assertFalse(bridge._camera_in_use("ch1"))
 
     def test_dvr_stream_plays_to_the_end(self) -> None:
-        dvr = test_native6036.FakeDVR()
+        dvr = test_native6036.FakeDVR(ranges=((0, 21),))
         dvr.start()
         self.addCleanup(dvr.done.set)
         self.addCleanup(dvr.server.close)
@@ -432,13 +542,12 @@ class BridgeTests(unittest.TestCase):
             bridge.run_frame_session(session)
         kinds = [kind for kind, _ in session.queue]
         self.assertEqual(session.status, "complete")
-        self.assertEqual(kinds.count(bridge.REC_VIDEO), dvr.total_video)
+        self.assertEqual(kinds.count(bridge.REC_VIDEO), 21 * 25)
         self.assertGreater(kinds.count(bridge.REC_AUDIO), 0)
         self.assertEqual(kinds[-1], bridge.REC_END)
         self.assertEqual((session.width, session.height), (704, 576))
-        sent = [kind for kind, *_ in dvr.requests]
-        self.assertEqual(sent.count(test_native6036.native6036.KIND_PAUSE), 2)
-        self.assertEqual(sent.count(test_native6036.native6036.KIND_RESUME), 2)
+        self.assertLessEqual(set(dvr.kinds()), dvr.ALLOWED)
+        self.assertEqual(session.bags, 5)
 
     def test_reentered_login_is_tested_again(self) -> None:
         item = bridge.camera("front_door")
@@ -522,6 +631,107 @@ class BridgeTests(unittest.TestCase):
                 bridge.get_thumbnail("front_door", start)
         client.assert_not_called()
 
+    def test_sd_card_is_never_read_while_recording(self) -> None:
+        self.addCleanup(bridge.SD_CARD_IDLE.clear)
+        self.addCleanup(bridge.SD_CARD_DUE.clear)
+        self.addCleanup(bridge.SD_CARD_LISTED.clear)
+        self.addCleanup(bridge.RECORDER_RETRY.clear)
+        path = bridge._camera_capabilities_path("front_door")
+        self.addCleanup(path.unlink, missing_ok=True)
+        client = MagicMock()
+        client.sd_card.return_value = {"status": "normal", "total_gb": 116.0, "used_gb": 90.1}
+        clock = [1000.0]
+
+        def poll(recording: bool, card: bool = True, step: float = 120.0) -> dict:
+            clock[0] += step
+            client.recorder.return_value = {"recording": recording, "card": card}
+            return bridge._sd_card("front_door", client)
+
+        with patch.object(bridge.time, "monotonic", side_effect=lambda: clock[0]):
+            for _ in range(2000):
+                state = poll(True)
+            self.assertEqual(state, {"status": "normal", "total_gb": None, "used_gb": None})
+            for recording in (False, True, False, False, True):
+                self.assertEqual(poll(recording)["status"], "normal")
+            client.sd_card.assert_not_called()
+            for _ in range(600):
+                poll(False)
+            client.sd_card.assert_called_once()
+            self.assertEqual(poll(True)["total_gb"], 116.0)
+            client.sd_card.return_value = {
+                "status": "no_sd_card",
+                "total_gb": None,
+                "used_gb": None,
+            }
+            self.assertEqual(poll(False, card=False)["status"], "no_sd_card")
+            self.assertEqual(poll(False, card=False)["status"], "no_sd_card")
+            client.recorder.return_value = None
+            client.sd_card.reset_mock()
+            self.assertEqual(bridge._sd_card("front_door", client)["status"], "unknown")
+            client.sd_card.assert_not_called()
+            client.recorder.reset_mock()
+            client.recorder.side_effect = TimeoutError
+            with self.assertRaises(TimeoutError):
+                bridge._sd_card("front_door", client)
+            for _ in range(20):
+                self.assertEqual(bridge._sd_card("front_door", client)["status"], "unknown")
+            client.recorder.assert_called_once()
+            client.recorder.side_effect = None
+            bridge.SD_CARD_LISTED.clear()
+            bridge.SD_CARD_DUE.clear()
+            clock[0] += bridge.RECORDER_RETRY_SECONDS
+            client.sd_card.return_value = {"status": "normal", "total_gb": 116.0, "used_gb": 90.1}
+            for _ in range(600):
+                self.assertEqual(poll(False, card=False)["status"], "normal")
+            client.sd_card.assert_called_once()
+
+    def test_availability_searches_only_the_ends_again(self) -> None:
+        now = datetime(2026, 12, 28, 11, 30)
+        archive = [("2026-12-25T06:32:32", "2026-12-28T11:29:00", "schedule")]
+        searches = []
+
+        def search(camera_id, start, stop, *, cache_name, ttl):
+            searches.append((cache_name, ttl))
+            segments = [
+                {"start": a, "stop": b, "type": kind}
+                for a, b, kind in (full if cache_name.startswith("history") and ttl else archive)
+                if a < stop.isoformat() and b > start.isoformat()
+            ]
+            return {"raw_segments": segments, **bridge.merge_segments(segments, start, stop)}
+
+        full = [("2026-12-24T01:00:00", "2026-12-28T00:00:10", "schedule")]
+        with (
+            patch.object(bridge, "camera_now", return_value=now),
+            patch.object(bridge, "search_window", side_effect=search),
+        ):
+            result = bridge.get_availability("front_door", 45)
+            self.assertEqual(result["earliest"], "2026-12-25T06:32:32")
+            self.assertEqual(result["latest"], "2026-12-28T11:29:00")
+            self.assertEqual(
+                result["days_with_recordings"],
+                ["2026-12-25", "2026-12-26", "2026-12-27", "2026-12-28"],
+            )
+            self.assertEqual(
+                searches,
+                [
+                    ("history-45", 41400),
+                    ("day-2026-12-28", 60),
+                    ("day-2026-12-24", 1800),
+                    ("day-2026-12-25", 1800),
+                ],
+            )
+            archive[:] = [("2026-12-28T10:00:00", "2026-12-28T11:29:00", "schedule")]
+            searches.clear()
+            result = bridge.get_availability("front_door", 45)
+            self.assertEqual(result["earliest"], "2026-12-28T10:00:00")
+            self.assertEqual(result["days_with_recordings"], ["2026-12-28"])
+            self.assertEqual(searches[-1], ("history-45", 0))
+            archive.clear()
+            full.clear()
+            result = bridge.get_availability("front_door", 45)
+            self.assertIsNone(result["earliest"])
+            self.assertEqual(result["available_history_hours"], 0)
+
     def test_wifi_is_read_rarely_and_never_during_playback(self) -> None:
         self.addCleanup(bridge.WIFI_READINGS.clear)
         self.addCleanup(setattr, bridge, "thumbnail_hold_until", 0.0)
@@ -536,10 +746,10 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(bridge._wifi("front_door", client), {"quality": 84})
         client.wifi.assert_called_once()
         now = time.monotonic()
-        with patch.object(bridge.time, "monotonic", return_value=now + 901):
+        with patch.object(bridge.time, "monotonic", return_value=now + 3601):
             self.assertEqual(bridge._wifi("front_door", client), {"quality": 10})
         client.wifi.side_effect = OSError
-        with patch.object(bridge.time, "monotonic", return_value=now + 1900):
+        with patch.object(bridge.time, "monotonic", return_value=now + 7300):
             self.assertEqual(bridge._wifi("front_door", client), {"quality": 10})
 
     def test_queued_hls_session_can_be_cancelled(self) -> None:
@@ -728,6 +938,7 @@ class BridgeTests(unittest.TestCase):
         self.addCleanup(bridge.SHARED_CLIENTS.clear)
         with patch.object(bridge, "_metadata_client") as client:
             client.return_value.timed_out = False
+            client.return_value.sock.getsockopt.return_value = b"\x01"
             client.return_value.clock_rule.return_value = "EET-2"
             self.assertEqual(bridge.camera_rule("front_door"), "EET-2")
             self.assertEqual(bridge.camera_rule("front_door"), "EET-2")

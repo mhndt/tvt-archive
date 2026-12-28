@@ -6,14 +6,16 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from common import BACK, CAMERA, TOKEN, URL, camera_entry
+from homeassistant.components.camera import async_get_image
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.tvt_archive.api import TVTArchiveAuthError
+from custom_components.tvt_archive.api import TVTArchiveApiError, TVTArchiveAuthError
 from custom_components.tvt_archive.const import DOMAIN
 
 
@@ -191,6 +193,39 @@ async def test_lost_camera_is_restored(hass: HomeAssistant, api: AsyncMock) -> N
     api.add_camera.assert_awaited_once_with(
         {"id": "front", "name": "Front", **login, "recording_audio": "auto"}
     )
+
+
+async def test_lost_dvr_channel_is_restored(hass: HomeAssistant, api: AsyncMock) -> None:
+    dvr = {**CAMERA, "port": 6036, "device": "dvr"}
+    api.cameras.return_value = {"cameras": [dvr]}
+    api.update_camera.return_value = {"camera": {**dvr, "channel": 5}, "test": {}}
+    entry = await _setup(hass, camera_entry(dvr, device="dvr", channel=5))
+    assert entry.state is ConfigEntryState.LOADED
+    api.update_camera.assert_awaited_once_with("front", {"channel": 5})
+    api.cameras.return_value = {"cameras": [{**dvr, "channel": 5}]}
+    await hass.data[DOMAIN][entry.entry_id]["coordinator"].async_refresh()
+    api.update_camera.assert_awaited_once()
+
+
+async def test_dvr_live_camera(hass: HomeAssistant, api: AsyncMock, hass_client) -> None:
+    dvr = {**CAMERA, "port": 6036, "device": "dvr", "channel": 2}
+    api.cameras.return_value = {"cameras": [dvr]}
+    api.live_snapshot.return_value = b"jpeg"
+    await _setup(hass, camera_entry(dvr, device="dvr", channel=2))
+    assert hass.states.get("camera.front_live").state == "idle"
+    assert (await async_get_image(hass, "camera.front_live")).content == b"jpeg"
+    chunks = [b"--frame", b"", b""]
+    stream = MagicMock(headers={"Content-Type": "multipart/x-mixed-replace;boundary=frame"})
+    stream.content.read = AsyncMock(side_effect=chunks)
+    api.open_live.return_value = stream
+    client = await hass_client()
+    response = await client.get("/api/camera_proxy_stream/camera.front_live")
+    assert response.status == 200
+    assert await response.read() == b"--frame"
+    stream.release.assert_called_once()
+    api.live_snapshot.side_effect = TVTArchiveApiError("busy")
+    with pytest.raises(HomeAssistantError):
+        await async_get_image(hass, "camera.front_live")
 
 
 async def test_lost_camera_without_a_saved_login(hass: HomeAssistant, api: AsyncMock) -> None:

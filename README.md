@@ -117,11 +117,11 @@ Each camera is added as a device with these entities:
 | `sensor.<camera>_available_history` | Hours between the oldest and latest recording |
 | `sensor.<camera>_oldest_recording` | Start of the oldest recording on the card |
 | `sensor.<camera>_latest_recording` | End of the latest recording |
-| `sensor.<camera>_sd_card` | Normal, No SD card, Unformatted, Formatting, or Error, with total and used GB. Cameras only |
+| `sensor.<camera>_sd_card` | Normal, No SD card, Unformatted, Formatting, or Error, with total and used GB once recording has paused. Cameras only |
 | `sensor.<camera>_wifi_signal` | WiFi signal, with link rate and channel. Only on cameras connected over WiFi |
 | `camera.<camera>_live` | Live view and snapshot. DVR channels only |
 
-Sensors update every two minutes. WiFi signal updates every 15 minutes and never during playback, since reading it makes the camera scan for networks, which slows its connection for about two seconds. A missing or failed SD card appears under Settings > Repairs, and a rejected camera login asks to re-authenticate.
+Sensors update every two minutes, or every 10 minutes for DVR channels. WiFi signal updates every hour and never during playback, since reading it makes the camera scan for networks, which slows its connection for about two seconds. A missing or failed SD card appears under Settings > Repairs, and a rejected camera login asks to re-authenticate.
 
 <details>
 <summary>Bridge settings</summary>

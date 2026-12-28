@@ -125,6 +125,29 @@ class NativePlaybackTests(unittest.TestCase):
             client.sd_card(), {"status": "no_sd_card", "total_gb": None, "used_gb": None}
         )
 
+    def test_recorder_state(self) -> None:
+        client = native9008.TVT9008Client("192.0.2.1", 9008, "user", "pass")
+        enums = b"<OpenAlramObj><enum>Motion</enum><enum>SdCard</enum></OpenAlramObj>"
+        replies = {
+            b"on": enums + b'<recStatusInfo type="boolean">true</recStatusInfo>',
+            b"off": b'<recStatusInfo type="boolean">false</recStatusInfo>',
+            b"old": b'<config version="1.0" status="failed" errorCode="499"/>',
+        }
+        commands = []
+
+        def command(name):
+            commands.append(name)
+            return native9008.InnerFrame(0, 0, 3, replies[key])
+
+        client.config_command = command
+        key = b"on"
+        self.assertEqual(client.recorder(), {"recording": True, "card": True})
+        key = b"off"
+        self.assertEqual(client.recorder(), {"recording": False, "card": False})
+        key = b"old"
+        self.assertIsNone(client.recorder())
+        self.assertEqual(set(commands), {"GetAlarmStatus"})
+
     def test_wifi_reads_the_connected_network(self) -> None:
         client = native9008.TVT9008Client("192.0.2.1", 9008, "user", "pass")
         replies = {
